@@ -10,7 +10,6 @@ ingest:
 
 workers: {}
 workerInitContainers: {}
-externalSecrets: {}
 
 cursor:
   size: 1Gi
