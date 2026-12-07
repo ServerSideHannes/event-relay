@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use rdkafka::{
-    ClientConfig, Offset, TopicPartitionList,
+    ClientConfig,
     consumer::{Consumer, StreamConsumer},
     producer::{FutureProducer, FutureRecord, Producer},
 };
@@ -40,17 +40,16 @@ fn kafka(bootstrap: &str) -> ClientConfig {
     config
 }
 
-pub fn reader(bootstrap: &str, topic: &str, next: i64) -> Result<StreamConsumer> {
+pub fn reader(bootstrap: &str, topic: &str, group: &str) -> Result<StreamConsumer> {
     validate_topic(topic)?;
     let consumer: StreamConsumer = kafka(bootstrap)
-        .set("group.id", "event-relay-manual")
+        .set("group.id", group)
         .set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
-        .set("auto.offset.reset", "error")
+        .set("auto.offset.reset", "earliest")
+        .set("session.timeout.ms", "10000")
         .create()?;
-    let mut partitions = TopicPartitionList::new();
-    partitions.add_partition_offset(topic, PARTITION, Offset::Offset(next))?;
-    consumer.assign(&partitions)?;
+    consumer.subscribe(&[topic])?;
     Ok(consumer)
 }
 

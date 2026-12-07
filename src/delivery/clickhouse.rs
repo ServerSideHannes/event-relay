@@ -116,15 +116,6 @@ impl ClickHouse {
         self
     }
 
-    pub fn identity(&self) -> String {
-        let kind = if self.json_payload {
-            "clickhouse-json"
-        } else {
-            "clickhouse"
-        };
-        format!("{kind}:{}:{}/{}", self.url, self.database, self.table)
-    }
-
     pub async fn deliver(&self, events: &[Event]) -> DeliveryResult<usize> {
         if events.is_empty() {
             return Ok(0);

@@ -1,22 +1,16 @@
 pub(crate) mod clickhouse;
 pub(crate) mod mixpanel;
 
-use std::{
-    collections::BTreeSet,
-    env,
-    fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{collections::BTreeSet, env, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use rdkafka::{
-    Message,
-    error::{KafkaError, RDKafkaErrorCode},
+    Message, Offset,
+    consumer::{CommitMode, Consumer},
+    error::KafkaError,
 };
 use reqwest::{Client, Response, StatusCode, Url};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::time::sleep;
 
@@ -42,71 +36,6 @@ impl Record {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Position {
-    target: String,
-    next: i64,
-}
-
-struct Cursor {
-    path: PathBuf,
-    state: Position,
-    _lock: File,
-}
-
-impl Cursor {
-    fn open(path: PathBuf, target: String) -> Result<Self> {
-        let lock_path = suffixed(&path, ".lock");
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
-        lock.try_lock().context("cursor already in use")?;
-        let state = match fs::read(&path) {
-            Ok(raw) => serde_json::from_slice::<Position>(&raw).context("invalid cursor file")?,
-            Err(err) if err.kind() == ErrorKind::NotFound => Position {
-                target: target.clone(),
-                next: 0,
-            },
-            Err(err) => return Err(err.into()),
-        };
-        ensure!(
-            state.target == target && state.next >= 0,
-            "cursor does not match the delivery configuration"
-        );
-        Ok(Self {
-            path,
-            state,
-            _lock: lock,
-        })
-    }
-
-    fn advance(&mut self, offset: i64) -> Result<()> {
-        self.state.next = offset.checked_add(1).context("invalid stream offset")?;
-        let tmp = suffixed(&self.path, ".tmp");
-        let mut file = File::create(&tmp)?;
-        serde_json::to_writer(&mut file, &self.state)?;
-        file.flush()?;
-        file.sync_all()?;
-        fs::rename(tmp, &self.path)?;
-        File::open(
-            self.path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new(".")),
-        )?
-        .sync_all()?;
-        Ok(())
-    }
-}
-
-fn suffixed(path: &std::path::Path, extension: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(extension);
-    name.into()
-}
-
 pub enum Sink {
     ClickHouse(ClickHouse),
     Mixpanel(Mixpanel),
@@ -125,13 +54,6 @@ impl Sink {
         match self {
             Self::ClickHouse(_) => "clickhouse",
             Self::Mixpanel(_) => "mixpanel",
-        }
-    }
-
-    fn identity(&self) -> String {
-        match self {
-            Self::ClickHouse(sink) => sink.identity(),
-            Self::Mixpanel(sink) => sink.identity(),
         }
     }
 
@@ -246,20 +168,42 @@ pub async fn from_env(kind: &str) -> Result<()> {
         "mixpanel" => Sink::Mixpanel(Mixpanel::from_env()?),
         _ => bail!("expected deliver clickhouse-json, clickhouse, or mixpanel"),
     };
-    run(
-        &env::var("ANALYTICS_KAFKA_BOOTSTRAP_SERVERS")?,
-        &env::var("ANALYTICS_KAFKA_TOPIC")?,
-        env::var("ANALYTICS_DELIVERY_CURSOR")?.into(),
-        sources,
-        sink,
-    )
-    .await
+    let group = env::var("ANALYTICS_DELIVERY_GROUP")
+        .unwrap_or_else(|_| format!("event-relay-deliver-{kind}"));
+    let bootstrap = env::var("ANALYTICS_KAFKA_BOOTSTRAP_SERVERS")?;
+    let topic = env::var("ANALYTICS_KAFKA_TOPIC")?;
+    tokio::select! {
+        result = run(
+            &bootstrap,
+            &topic,
+            &group,
+            sources,
+            sink,
+        ) => result,
+        () = terminated() => {
+            tracing::info!("shutdown requested, leaving the consumer group");
+            Ok(())
+        }
+    }
 }
 
+async fn terminated() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+/// Replicas sharing `group` elect one active deliverer through Kafka's consumer group: the
+/// topic has one partition, so exactly one member receives it and the others stand by. The
+/// committed group offset is the durable checkpoint, written after each record is delivered
+/// (at-least-once; the sinks deduplicate replays).
 pub async fn run(
     bootstrap: &str,
     topic: &str,
-    path: PathBuf,
+    group: &str,
     sources: BTreeSet<String>,
     sink: Sink,
 ) -> Result<()> {
@@ -267,48 +211,37 @@ pub async fn run(
         !sources.is_empty(),
         "at least one delivery source must be configured"
     );
-    let mut cursor = Cursor::open(
-        path,
-        serde_json::to_string(&(bootstrap, topic, sink.identity(), &sources))?,
-    )?;
-    let consumer = crate::kafka::reader(bootstrap, topic, cursor.state.next)?;
+    let consumer = crate::kafka::reader(bootstrap, topic, group)?;
     let sink_name = sink.name();
-    tracing::info!(
-        topic,
-        sink = sink_name,
-        offset = cursor.state.next,
-        sources = ?sources,
-        cursor = %cursor.path.display(),
-        "delivery started"
-    );
+    tracing::info!(topic, group, sink = sink_name, sources = ?sources, "delivery standing by for the partition");
+    let mut next: Option<i64> = None;
     loop {
         let delivery = match consumer.recv().await {
             Ok(message) => message,
             Err(error) if matches!(error, KafkaError::MessageConsumptionFatal(_)) => {
                 return Err(error.into());
             }
-            Err(error)
-                if matches!(
-                    error.rdkafka_error_code(),
-                    Some(RDKafkaErrorCode::AutoOffsetReset | RDKafkaErrorCode::OffsetOutOfRange)
-                ) =>
-            {
-                bail!(
-                    "Kafka cursor offset {} is no longer available: {error}",
-                    cursor.state.next
-                );
-            }
             Err(error) => {
-                tracing::warn!(offset = cursor.state.next, %error, "Kafka fetch failed, retrying");
+                tracing::warn!(?next, %error, "Kafka fetch failed, retrying");
                 sleep(Duration::from_secs(1)).await;
                 continue;
             }
         };
         let offset = delivery.offset();
+        if next.is_none() {
+            let committed = consumer
+                .committed(Duration::from_secs(10))?
+                .find_partition(delivery.topic(), delivery.partition())
+                .map(|partition| partition.offset());
+            if let Some(Offset::Offset(committed)) = committed {
+                next = Some(committed);
+            }
+            tracing::info!(offset, ?next, "delivery became active");
+        }
         ensure!(
-            offset == cursor.state.next,
+            next.is_none_or(|next| offset == next),
             "stream offset gap: wanted {}, received {offset}",
-            cursor.state.next
+            next.unwrap_or_default()
         );
         let record: Record =
             serde_json::from_slice(delivery.payload().context("missing Kafka payload")?)
@@ -371,7 +304,12 @@ pub async fn run(
         } else {
             tracing::trace!(offset, source = %record.source, "skipped record for unconfigured source");
         }
-        cursor.advance(offset)?;
+        consumer
+            .commit_message(&delivery, CommitMode::Sync)
+            .with_context(|| {
+                format!("could not checkpoint offset {offset}; another replica may have taken over")
+            })?;
+        next = Some(offset + 1);
     }
 }
 

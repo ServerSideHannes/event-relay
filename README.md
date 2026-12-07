@@ -45,7 +45,7 @@ kubectl port-forward svc/event-relay-ingest 3049:3049
 
 The chart defaults to `analytics.events`; change it with `kafka.topic`. For browser access, set `ingress.host` and, if needed, `ingress.className`, `ingress.tlsSecret`, and `ingest.corsOrigins`. Supply DNS and the TLS Secret separately. On Traefik, set `ingress.traefik.enabled=true` to render an IngressRoute instead (`ingress.className` is ignored) that exposes only `GET /p.js` and `OPTIONS`/`POST` on `/api/s/{page,track,identify,group}`; set `ingress.traefik.writeKeyId` to also require `X-Write-Key` to start with `<id>:`. Use the collector host at its root path, or configure your gateway to rewrite paths before forwarding.
 
-To enable a worker, create a Secret with the sink settings and `ANALYTICS_DELIVERY_SOURCES` (see below). For example, use `--set-string workers.clickhouse-json=event-relay-clickhouse` on the Helm command. The chart supports `clickhouse-json`, `clickhouse`, and `mixpanel`. Create the destination table before enabling ClickHouse. Each enabled worker gets a separate PVC; set `cursor.storageClassName` if the cluster has no default StorageClass. Uninstall retains these PVCs to preserve offsets.
+To enable a worker, create a Secret with the sink settings and `ANALYTICS_DELIVERY_SOURCES` (see below). For example, use `--set-string workers.clickhouse-json=event-relay-clickhouse` on the Helm command. The chart supports `clickhouse-json`, `clickhouse`, and `mixpanel`. Create the destination table before enabling ClickHouse. All enabled workers run as separate containers in one `<release>-delivery` Deployment with `delivery.replicas` replicas (default 2) and a PodDisruptionBudget. Replicas elect an active deliverer per sink through a Kafka consumer group named `<release>-<worker>`, so a failed pod is replaced by a standby within about 10 seconds. The topic has one partition, so replicas add failover, not throughput. Offsets are stored in Kafka, not on disk. When upgrading from chart 0.3, set each new group's offset to the old `cursor.json` `next` value before rolling out, for example `kafka-consumer-groups.sh --group <release>-<worker> --topic <topic>:0 --reset-offsets --to-offset <next> --execute`; otherwise delivery restarts at the beginning of the topic.
 
 The chart only references existing Kubernetes Secrets. If you use External Secrets Operator, manage your ExternalSecret separately and pass the name of the resulting Secret to the chart. Set `workerInitContainers.<mode>` to a list of Kubernetes init containers if a worker needs a startup task.
 
@@ -55,7 +55,7 @@ To publish a chart release, bump its `version` in `charts/event-relay/Chart.yaml
 
 ## Deliver
 
-Run a separate instance of the same image with one of these commands. Give each worker a separate persistent cursor file and write access to its directory. Set `ANALYTICS_KAFKA_BOOTSTRAP_SERVERS`, `ANALYTICS_KAFKA_TOPIC`, `ANALYTICS_DELIVERY_SOURCES` (space-separated source IDs), `ANALYTICS_DELIVERY_CURSOR` (absolute file path), and `ANALYTICS_SINK_URL`.
+Run a separate instance of the same image with one of these commands. Set `ANALYTICS_KAFKA_BOOTSTRAP_SERVERS`, `ANALYTICS_KAFKA_TOPIC`, `ANALYTICS_DELIVERY_SOURCES` (space-separated source IDs), and `ANALYTICS_SINK_URL`. Instances that share `ANALYTICS_DELIVERY_GROUP` (default `event-relay-deliver-<sink>`) take turns: one delivers and the rest stand by. Give each sink its own group, and pick a new group to replay a topic from the start.
 
 - `deliver clickhouse-json`: inserts the complete normalized event into a `payload String` column. For example, `CREATE TABLE default.events (payload String) ENGINE = MergeTree ORDER BY tuple()`.
 - `deliver clickhouse`: inserts a flattened row with strict column matching. See the [schema fixture](src/tests/delivery.rs) for examples of the generated columns.
@@ -69,7 +69,7 @@ Set `ANALYTICS_CLICKHOUSE_PRESERVE_UNMAPPED=true` to keep unknown flattened fiel
 
 Mixpanel uses `ANALYTICS_MIXPANEL_PROJECT_ID`, `ANALYTICS_MIXPANEL_TOKEN`, `ANALYTICS_MIXPANEL_USER`, `ANALYTICS_MIXPANEL_PASSWORD`, and `ANALYTICS_MIXPANEL_GROUP_KEY`. Use the HTTPS endpoint for your project region. Set `ANALYTICS_MIXPANEL_FILTER_BOTS=true` to skip events with Jitsu's bot user-agent keywords, and `ANALYTICS_MIXPANEL_SEND_IDENTIFY_EVENTS=true` to send an `Identify` event after updating the profile. Both are off by default.
 
-Ingest acknowledges after Kafka acknowledges. Delivery is at least once: the cursor advances after sink acknowledgement, so a crash between those steps can replay events. A fresh cursor starts at offset zero. Keep it on disk and monitor consumer lag and Kafka retention.
+Ingest acknowledges after Kafka acknowledges. Delivery is at least once: the group offset is committed after sink acknowledgement, so a crash or failover between those steps can replay one record. A new group starts at the earliest offset. If the committed offset has expired from Kafka, delivery stops with an offset gap error instead of skipping events. Monitor consumer lag and Kafka retention.
 
 ## Logging
 
