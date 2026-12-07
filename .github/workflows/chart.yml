@@ -38,3 +38,17 @@ jobs:
           helm lint "$chart" --set-string kafka.bootstrapServers=kafka:9092
           helm package "$chart" --destination "$RUNNER_TEMP"
           helm push "$RUNNER_TEMP/event-relay-$version.tgz" "$registry"
+      - name: Dispatch the deployment of this chart
+        env:
+          TARGET: ${{ secrets.DISPATCH_TARGET }}
+          TOKEN: ${{ secrets.DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$TARGET" ] || [ -z "$TOKEN" ]; then
+            echo "::notice::DISPATCH_TARGET or DISPATCH_TOKEN is not set; skipping the deployment dispatch"
+            exit 0
+          fi
+          version=$(awk '$1 == "version:" {print $2}' charts/event-relay/Chart.yaml)
+          curl -fsS --retry 3 -X POST "$TARGET" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -d "$(jq -n --arg version "$version" '{ref: "main", inputs: {chart_version: $version}}')"

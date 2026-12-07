@@ -42,3 +42,17 @@ jobs:
             --metadata-file "$RUNNER_TEMP/image.json" .
           digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")
           printf '\x60%s@%s\x60\n' "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Dispatch the deployment of this image
+        env:
+          TARGET: ${{ secrets.DISPATCH_TARGET }}
+          TOKEN: ${{ secrets.DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$TARGET" ] || [ -z "$TOKEN" ]; then
+            echo "::notice::DISPATCH_TARGET or DISPATCH_TOKEN is not set; skipping the deployment dispatch"
+            exit 0
+          fi
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")
+          curl -fsS --retry 3 -X POST "$TARGET" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -d "$(jq -n --arg digest "$digest" '{ref: "main", inputs: {image_digest: $digest}}')"
