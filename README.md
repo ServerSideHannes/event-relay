@@ -49,6 +49,8 @@ To enable a worker, create a Secret with the sink settings and `ANALYTICS_DELIVE
 
 The chart only references existing Kubernetes Secrets. If you use External Secrets Operator, manage your ExternalSecret separately and pass the name of the resulting Secret to the chart. Set `workerInitContainers.<mode>` to a list of Kubernetes init containers if a worker needs a startup task.
 
+Set `logLevel` (for example `event_relay=debug,warn`) to pass `RUST_LOG` to every deployment; it is unset by default, so the image logs at `info`.
+
 To publish a chart release, bump its `version` in `charts/event-relay/Chart.yaml` and merge to `main`. Published versions are not overwritten.
 
 ## Deliver
