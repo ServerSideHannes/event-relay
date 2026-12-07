@@ -195,7 +195,9 @@ pub async fn from_env(kind: &str) -> Result<()> {
     let source_list = env::var("ANALYTICS_DELIVERY_SOURCES")?;
     let sources = source_list.split_whitespace().map(str::to_owned).collect();
     let sink = match kind {
-        "clickhouse" => Sink::ClickHouse(ClickHouse::from_env()?),
+        "clickhouse" => Sink::ClickHouse(ClickHouse::from_env()?.with_string_column_prefixes(
+            &env::var("ANALYTICS_CLICKHOUSE_STRING_COLUMN_PREFIXES").unwrap_or_default(),
+        )?),
         "clickhouse-json" => Sink::ClickHouse(ClickHouse::from_env()?.with_json_payload()),
         "mixpanel" => Sink::Mixpanel(Mixpanel::from_env()?),
         _ => bail!("expected deliver clickhouse-json, clickhouse, or mixpanel"),
