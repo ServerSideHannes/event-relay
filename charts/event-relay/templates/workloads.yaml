@@ -14,8 +14,10 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: {{ $name }}
+  {{- with $.Values.cursor.annotations }}
   annotations:
-    helm.sh/resource-policy: keep
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   accessModes: [ReadWriteOnce]
   {{- with $.Values.cursor.storageClassName }}
@@ -60,6 +62,12 @@ spec:
         {{- if not $ingest }}
         fsGroup: 65532
         {{- end }}
+      {{- if not $ingest }}
+      {{- with get $.Values.workerInitContainers $mode }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- end }}
       containers:
         - name: event-relay
           image: {{ $.Values.image | quote }}

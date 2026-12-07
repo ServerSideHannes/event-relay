@@ -37,13 +37,15 @@ The [Helm chart](charts/event-relay) runs on amd64 nodes. Create the Kafka topic
 kubectl create secret generic event-relay-ingest \
   --from-literal='ANALYTICS_SOURCES=[{"id":"demo","key":"demo:fixture","client":"browser"}]'
 helm upgrade --install event-relay oci://ghcr.io/serversidehannes/charts/event-relay \
-  --version 0.1.0 --set-string kafka.bootstrapServers=kafka:9092
+  --version 0.1.1 --set-string kafka.bootstrapServers=kafka:9092
 kubectl port-forward svc/event-relay-ingest 3049:3049
 ```
 
 The chart defaults to `analytics.events`; change it with `kafka.topic`. For browser access, set `ingress.host` and, if needed, `ingress.className`, `ingress.tlsSecret`, and `ingest.corsOrigins`. Supply DNS and the TLS Secret separately. Use the collector host at its root path, or configure your gateway to rewrite paths before forwarding.
 
 To enable a worker, create a Secret with the sink settings and `ANALYTICS_DELIVERY_SOURCES` (see below). For example, use `--set-string workers.clickhouse-json=event-relay-clickhouse` on the Helm command. The chart supports `clickhouse-json`, `clickhouse`, and `mixpanel`. Create the destination table before enabling ClickHouse. Each enabled worker gets a separate PVC; set `cursor.storageClassName` if the cluster has no default StorageClass. Uninstall retains these PVCs to preserve offsets.
+
+If you use External Secrets Operator, set `externalSecrets.<name>` to an ExternalSecret `spec` and use the resulting Secret name for the ingest or worker configuration. Set `workerInitContainers.<mode>` to a list of Kubernetes init containers if a worker needs a startup task. Leave both unset when the Secrets and destination tables already exist.
 
 ## Deliver
 
