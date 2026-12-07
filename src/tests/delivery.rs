@@ -30,7 +30,7 @@ use tokio::{
 };
 
 use crate::{
-    delivery::{self, Sink, clickhouse::ClickHouse, mixpanel::Mixpanel},
+    delivery::{self, Event, Sink, clickhouse::ClickHouse, mixpanel::Mixpanel},
     kafka::Stream,
 };
 
@@ -386,6 +386,103 @@ async fn evolves_only_allowed_clickhouse_string_columns() -> Result<()> {
         )).await?,
         "7"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Kafka and ClickHouse"]
+async fn unmapped_fields_do_not_block_clickhouse_cursor() -> Result<()> {
+    let bootstrap = env::var("TEST_KAFKA_BOOTSTRAP_SERVERS")?;
+    let ch = env::var("TEST_CLICKHOUSE_URL")?;
+    let id = uuid::Uuid::new_v4().simple();
+    let topic = format!("event-relay-unmapped-{id}");
+    let table = format!("events_{id}");
+    let dir = Scratch(env::temp_dir().join(&topic));
+    fs::create_dir(&dir.0)?;
+    let cursor = dir.0.join("cursor.json");
+    super::create_topic(&bootstrap, &topic).await?;
+    sql(
+        &ch,
+        &format!(
+        "CREATE TABLE default.{table} (message_id String, timestamp DateTime64(6),
+         received_at DateTime64(6), type String, event String, credits_cost Int64, flag UInt8,
+         _unmapped_data String, unmapped_column_count Int64) ENGINE = MergeTree ORDER BY message_id"
+    ),
+    )
+    .await?;
+    let new_sink = || {
+        ClickHouse::new(
+            &ch,
+            "default".into(),
+            table.clone(),
+            Some(("analytics-test".into(), "analytics-test".into())),
+        )?
+        .with_string_column_prefixes("experiment_")
+    };
+    let event = |id, properties| json!({"messageId":id,"type":"track","event":"fixture","properties":properties});
+    let stream = Stream::new(bootstrap.clone(), topic.clone())?;
+    let before = prepare(&bootstrap, &topic, &cursor, Sink::ClickHouse(new_sink()?));
+    append(&stream, "app", vec![event("01", json!({"credits_cost":1}))]).await?;
+    wait(&cursor, 1).await?;
+    before.abort();
+    let _ = before.await;
+
+    let mut extra =
+        Event::from_iter((0..66).map(|i| (format!("experiment_f{i:02}"), json!("variant"))));
+    extra.extend([
+        (
+            "context_client_ids_ga4_session_ids_new".into(),
+            json!("fixture-session"),
+        ),
+        ("credits_cost".into(), json!(0.25)),
+        ("flag".into(), json!(256)),
+        ("_unmapped_data".into(), json!("caller field")),
+        ("unmapped_column_count".into(), json!(99)),
+    ]);
+    append(&stream, "app", vec![event("02", json!(extra))]).await?;
+    append(
+        &stream,
+        "app",
+        vec![event("03", json!({"credits_cost":7.0,"flag":true}))],
+    )
+    .await?;
+    let after = prepare(
+        &bootstrap,
+        &topic,
+        &cursor,
+        Sink::ClickHouse(new_sink()?.with_unmapped_fields()),
+    );
+    let result = wait(&cursor, 3).await;
+    after.abort();
+    let _ = after.await;
+    result?;
+
+    let rows = sql(&ch, &format!(
+        "SELECT message_id, credits_cost, flag, _unmapped_data, unmapped_column_count, experiment_f00
+         FROM default.{table} ORDER BY message_id FORMAT JSONEachRow"
+    )).await?;
+    let rows = rows
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["message_id"], "01");
+    assert_eq!(rows[1]["message_id"], "02");
+    assert_eq!(rows[1]["experiment_f00"], "variant");
+    assert_eq!(rows[1]["unmapped_column_count"], 7);
+    let unmapped: Value = serde_json::from_str(rows[1]["_unmapped_data"].as_str().unwrap())?;
+    assert_eq!(
+        unmapped,
+        json!({
+            "context_client_ids_ga4_session_ids_new":"fixture-session",
+            "credits_cost":0.25,"flag":256,"_unmapped_data":"caller field","unmapped_column_count":99,
+            "experiment_f64":"variant","experiment_f65":"variant"
+        })
+    );
+    assert_eq!(rows[2]["message_id"], "03");
+    assert_eq!(rows[2]["credits_cost"], 7);
+    assert_eq!(rows[2]["flag"], 1);
+    assert_eq!(rows[2]["unmapped_column_count"], 0);
     Ok(())
 }
 
