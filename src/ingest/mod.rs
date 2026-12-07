@@ -1,0 +1,100 @@
+mod http;
+
+use std::{env, sync::Arc, time::Duration};
+
+use anyhow::{Context, Result};
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    http::{HeaderValue, Method, header},
+    routing::{get, post},
+};
+use sha2::{Digest, Sha256};
+use tokio::{net::TcpListener, sync::Semaphore};
+use tower_http::{cors::CorsLayer, decompression::RequestDecompressionLayer};
+
+pub(super) use self::http::Source;
+use self::http::State;
+use crate::kafka::Stream;
+
+pub(super) const SDK_SHA256: &str =
+    "33670bcad77d418de3f6d702e0d0f4e85a5c2cf0cfe0200347e9385d51ac8eb3";
+pub(super) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+pub(super) async fn serve() -> Result<()> {
+    let sources = Source::load(&env::var("ANALYTICS_SOURCES")?)?;
+    let script =
+        std::fs::read(env::var("ANALYTICS_SDK_FILE")?).context("read pinned browser SDK")?;
+    anyhow::ensure!(
+        format!("{:x}", Sha256::digest(&script)) == SDK_SHA256,
+        "browser SDK checksum mismatch"
+    );
+    let origins = env::var("ANALYTICS_CORS_ORIGINS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<HeaderValue>, _>>()?;
+    let stream = Stream::new(
+        env::var("ANALYTICS_KAFKA_BOOTSTRAP_SERVERS")?,
+        env::var("ANALYTICS_KAFKA_TOPIC")?,
+    )?;
+    let router = app(stream, sources, script.into(), origins);
+    let bind = env::var("ANALYTICS_BIND").unwrap_or_else(|_| "127.0.0.1:3049".into());
+    let listener = TcpListener::bind(bind).await?;
+    eprintln!("analytics ingest listening on {}", listener.local_addr()?);
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await?;
+    Ok(())
+}
+
+pub(super) fn app(
+    stream: Stream,
+    sources: Vec<Source>,
+    script: axum::body::Bytes,
+    origins: Vec<HeaderValue>,
+) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(origins)
+        .allow_credentials(true)
+        .allow_methods([Method::POST, Method::GET, Method::HEAD])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::CACHE_CONTROL,
+            "x-write-key".parse().unwrap(),
+            "x-ip-policy".parse().unwrap(),
+        ])
+        .max_age(Duration::from_secs(86_400));
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/ready", get(http::ready))
+        .route("/p.js", get(http::sdk))
+        .route("/v1/batch", post(http::segment))
+        .route("/api/s/{kind}", post(http::single))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(RequestDecompressionLayer::new().gzip(true))
+        .layer(cors)
+        .with_state(Arc::new(State {
+            sources,
+            script,
+            stream,
+            slots: Semaphore::new(32),
+        }))
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = term.recv() => (),
+            _ = tokio::signal::ctrl_c() => (),
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
