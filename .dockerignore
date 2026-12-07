@@ -1,0 +1,7 @@
+**
+!Cargo.lock
+!Cargo.toml
+!LICENSE
+!licenses/**
+!src/**
+src/tests/
