@@ -1,13 +1,19 @@
-use std::{collections::BTreeSet, env};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+};
 
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use reqwest::{Client, RequestBuilder, Url};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use super::{DeliveryResult, Event, Failure, accepted, endpoint, http, text};
+use super::{
+    DeliveryResult, Event, Failure, accepted, clickhouse_exception_code, endpoint, http, text,
+};
 
 pub struct ClickHouse {
     url: Url,
@@ -25,6 +31,8 @@ const MAX_MANAGED_COLUMNS: usize = 64;
 #[derive(Deserialize)]
 struct Column {
     name: String,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 impl ClickHouse {
@@ -111,7 +119,7 @@ impl ClickHouse {
             body.push(b'\n');
         }
         let sql = format!("INSERT INTO `{}`.`{}` {format}", self.database, self.table);
-        command(
+        let result = command(
             self.request()
                 .query(&[
                     ("query", sql.as_str()),
@@ -121,7 +129,18 @@ impl ClickHouse {
                 ])
                 .body(body),
         )
-        .await
+        .await;
+        match result {
+            Err(Failure::Stop(error)) if !self.json_payload => {
+                if let Ok(columns) = self.load_columns().await
+                    && let Some(hint) = schema_hint(rows, &columns)
+                {
+                    return Err(error.context(hint).into());
+                }
+                Err(error.into())
+            }
+            result => result,
+        }
     }
 
     fn request(&self) -> RequestBuilder {
@@ -152,21 +171,7 @@ impl ClickHouse {
             return Ok(());
         }
 
-        let sql = "SELECT name FROM system.columns WHERE database = {db:String} AND table = {tbl:String} FORMAT JSONEachRow";
-        let response = body(
-            self.request()
-                .query(&[
-                    ("param_db", self.database.as_str()),
-                    ("param_tbl", self.table.as_str()),
-                ])
-                .body(sql),
-        )
-        .await?;
-        let mut known = serde_json::Deserializer::from_slice(&response)
-            .into_iter::<Column>()
-            .map(|column| column.map(|column| column.name))
-            .collect::<Result<BTreeSet<_>, _>>()
-            .context("invalid ClickHouse column metadata")?;
+        let mut known: BTreeSet<_> = self.load_columns().await?.into_keys().collect();
         if known.is_empty() {
             return Err(anyhow::anyhow!("ClickHouse destination has no visible columns").into());
         }
@@ -175,7 +180,8 @@ impl ClickHouse {
         for (name, value) in fields().filter(|(name, _)| !known.contains(*name)) {
             if !(self.manages(name) && column_identifier(name) && value.is_string()) {
                 return Err(anyhow::anyhow!(
-                    "unknown ClickHouse column is not eligible for automatic String columns"
+                    "unknown ClickHouse column is not eligible for automatic String columns ({})",
+                    unknown_column(name, value)
                 )
                 .into());
             }
@@ -202,6 +208,75 @@ impl ClickHouse {
         *cache = Some(known);
         Ok(())
     }
+
+    async fn load_columns(&self) -> DeliveryResult<BTreeMap<String, String>> {
+        let sql = "SELECT name, type FROM system.columns WHERE database = {db:String} AND table = {tbl:String} FORMAT JSONEachRow";
+        let response = body(
+            self.request()
+                .query(&[
+                    ("param_db", self.database.as_str()),
+                    ("param_tbl", self.table.as_str()),
+                ])
+                .body(sql),
+        )
+        .await?;
+        Ok(serde_json::Deserializer::from_slice(&response)
+            .into_iter::<Column>()
+            .map(|column| column.map(|column| (column.name, column.kind)))
+            .collect::<Result<_, _>>()
+            .context("invalid ClickHouse column metadata")?)
+    }
+}
+
+fn schema_hint(rows: &[Event], columns: &BTreeMap<String, String>) -> Option<String> {
+    for (name, value) in rows.iter().flat_map(|row| row.iter()) {
+        let Some(kind) = columns.get(name) else {
+            if !columns.is_empty() {
+                return Some(unknown_column(name, value));
+            }
+            continue;
+        };
+        let base = kind
+            .strip_prefix("Nullable(")
+            .and_then(|kind| kind.strip_suffix(')'))
+            .unwrap_or(kind);
+        if column_identifier(name)
+            && base
+                .strip_prefix("Int")
+                .or_else(|| base.strip_prefix("UInt"))
+                .is_some_and(|bits| matches!(bits, "8" | "16" | "32" | "64" | "128" | "256"))
+            && value.as_number().is_some_and(|number| number.is_f64())
+        {
+            return Some(format!(
+                "ClickHouse schema mismatch: column={name} expected={kind} actual={}",
+                value_kind(value)
+            ));
+        }
+    }
+    None
+}
+
+fn unknown_column(name: &str, value: &Value) -> String {
+    format!(
+        "column_sha256={:x} expected=known_column actual={}",
+        Sha256::digest(name.as_bytes()),
+        value_kind(value)
+    )
+}
+
+fn value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.as_f64().is_some_and(|n| n.fract() != 0.0) => {
+            "fractional_number"
+        }
+        Value::Number(number) if number.is_f64() => "floating_point_number",
+        Value::Number(_) => "integer",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 fn column_identifier(name: &str) -> bool {
@@ -219,7 +294,7 @@ async fn body(request: RequestBuilder) -> DeliveryResult<Bytes> {
         .contains_key("x-clickhouse-exception-code")
     {
         tracing::warn!(
-            code = ?response.headers().get("x-clickhouse-exception-code"),
+            code = ?clickhouse_exception_code(&response),
             "ClickHouse returned an exception"
         );
         return Err(Failure::Retry("ClickHouse returned an exception", None));

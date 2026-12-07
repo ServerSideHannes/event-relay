@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::Semaphore};
 use tower_http::{cors::CorsLayer, decompression::RequestDecompressionLayer, trace::TraceLayer};
 
-pub(super) use self::http::Source;
 use self::http::State;
+pub(super) use self::http::{Source, valid_producer};
 use crate::kafka::Stream;
 
 pub(super) const SDK_SHA256: &str =

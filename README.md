@@ -73,6 +73,10 @@ Ingest acknowledges after Kafka acknowledges. Delivery is at least once: the cur
 
 Logs go to stderr. Set `RUST_LOG` to control verbosity (default `info`; for example `RUST_LOG=event_relay=debug,warn`). Set `ANALYTICS_LOG_FORMAT=json` for one JSON object per line. Request rejections log at `warn`, Kafka and sink failures at `warn` or `error`, and per-request and per-record detail at `debug`. Write keys and event contents are never logged.
 
+Set the optional `producer` field on a source in `ANALYTICS_SOURCES` (for example `"producer":"backend"`) to label records from that key in ingest and delivery logs. Use 1–32 ASCII letters, numbers, underscores, or hyphens. Keys can share a routing `id` while having distinct producer labels; clients that share a key also share its label. Existing Kafka records log `producer=unknown`. Labels do not affect routing or cursor identity.
+
+Delivery logs include the sink, offset, number of events processed, rows written to ClickHouse or events acknowledged by Mixpanel, bot-filtered events, and profile updates. ClickHouse failures include a numeric exception code when available and a schema hint when an incompatible field can be identified without logging event values.
+
 ## Develop
 
 Use `cargo test --locked` or build the container with `docker build .`. The ignored tests require disposable Docker containers. Set `TEST_KAFKA_BOOTSTRAP_SERVERS`, `TEST_KAFKA_CONTAINER` (the broker test pauses and restarts it), and `TEST_CLICKHOUSE_URL` (an HTTP endpoint with the fixture user `analytics-test` and password `analytics-test`). Run `cargo test --locked -- --ignored --test-threads=1`. Never point these tests at shared services.
