@@ -110,6 +110,11 @@ type Rejection = (StatusCode, Json<Value>);
 type Outcome = std::result::Result<Json<Value>, Rejection>;
 
 fn fail(status: StatusCode, error: &'static str) -> Rejection {
+    if status.is_server_error() {
+        tracing::error!(status = status.as_u16(), error, "request failed");
+    } else {
+        tracing::warn!(status = status.as_u16(), error, "request rejected");
+    }
     (status, Json(json!({ "ok": false, "error": error })))
 }
 
@@ -369,7 +374,11 @@ async fn publish(
         return Ok(());
     }
     let unavailable = || fail(StatusCode::SERVICE_UNAVAILABLE, "event stream unavailable");
-    let _slot = state.slots.try_acquire().map_err(|_| unavailable())?;
+    let _slot = state.slots.try_acquire().map_err(|_| {
+        tracing::warn!(source = %source.id, "too many concurrent publishes");
+        unavailable()
+    })?;
+    let events_len = events.len();
     let payload = serde_json::to_vec(&Record {
         version: 1,
         source: &source.id,
@@ -382,11 +391,12 @@ async fn publish(
             "event batch is too large",
         ));
     }
-    state
-        .stream
-        .publish(&payload)
-        .await
-        .map_err(|_| unavailable())
+    state.stream.publish(&payload).await.map_err(|error| {
+        tracing::error!(source = %source.id, error = format!("{error:#}"), "Kafka publish failed");
+        unavailable()
+    })?;
+    tracing::debug!(source = %source.id, events = events_len, bytes = payload.len(), "published events");
+    Ok(())
 }
 
 #[test]

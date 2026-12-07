@@ -67,6 +67,10 @@ Mixpanel uses `ANALYTICS_MIXPANEL_PROJECT_ID`, `ANALYTICS_MIXPANEL_TOKEN`, `ANAL
 
 Ingest acknowledges after Kafka acknowledges. Delivery is at least once: the cursor advances after sink acknowledgement, so a crash between those steps can replay events. A fresh cursor starts at offset zero. Keep it on disk and monitor consumer lag and Kafka retention.
 
+## Logging
+
+Logs go to stderr. Set `RUST_LOG` to control verbosity (default `info`; for example `RUST_LOG=event_relay=debug,warn`). Set `ANALYTICS_LOG_FORMAT=json` for one JSON object per line. Request rejections log at `warn`, Kafka and sink failures at `warn` or `error`, and per-request and per-record detail at `debug`. Write keys and event contents are never logged.
+
 ## Develop
 
 Use `cargo test --locked` or build the container with `docker build .`. The ignored tests require disposable Docker containers. Set `TEST_KAFKA_BOOTSTRAP_SERVERS`, `TEST_KAFKA_CONTAINER` (the broker test pauses and restarts it), and `TEST_CLICKHOUSE_URL` (an HTTP endpoint with the fixture user `analytics-test` and password `analytics-test`). Run `cargo test --locked -- --ignored --test-threads=1`. Never point these tests at shared services.

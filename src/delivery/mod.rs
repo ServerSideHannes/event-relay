@@ -154,10 +154,10 @@ pub fn endpoint(value: &str) -> Result<Url> {
 }
 
 pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Response> {
-    let response = request
-        .send()
-        .await
-        .map_err(|_| Failure::Retry("HTTP connection or timeout", None))?;
+    let response = request.send().await.map_err(|error| {
+        tracing::warn!(error = %error.without_url(), "sink request failed");
+        Failure::Retry("HTTP connection or timeout", None)
+    })?;
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -179,6 +179,7 @@ pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Respon
                 })
             })
             .map(Duration::from_secs);
+        tracing::warn!(%status, ?retry_after, "sink returned retryable status");
         let reason = if status == StatusCode::TOO_MANY_REQUESTS {
             "HTTP rate limit"
         } else {
@@ -228,6 +229,13 @@ pub async fn run(
         serde_json::to_string(&(bootstrap, topic, sink.identity(), &sources))?,
     )?;
     let consumer = crate::kafka::reader(bootstrap, topic, cursor.state.next)?;
+    tracing::info!(
+        topic,
+        offset = cursor.state.next,
+        sources = ?sources,
+        cursor = %cursor.path.display(),
+        "delivery started"
+    );
     loop {
         let delivery = match consumer.recv().await {
             Ok(message) => message,
@@ -246,7 +254,7 @@ pub async fn run(
                 );
             }
             Err(error) => {
-                eprintln!("Kafka fetch retry at offset {}: {error}", cursor.state.next);
+                tracing::warn!(offset = cursor.state.next, %error, "Kafka fetch failed, retrying");
                 sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -266,12 +274,27 @@ pub async fn run(
         );
         if sources.contains(&record.source) {
             let mut backoff = Duration::from_millis(250);
+            let mut attempts = 0u32;
             loop {
                 match sink.deliver(&record.events).await {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        if attempts > 0 {
+                            tracing::info!(offset, attempts, "delivery recovered");
+                        }
+                        tracing::debug!(offset, source = %record.source, events = record.events.len(), "delivered");
+                        break;
+                    }
                     Err(Failure::Retry(reason, retry_after)) => {
-                        eprintln!("delivery retry at offset {offset}: {reason}");
-                        sleep(backoff.max(retry_after.unwrap_or_default())).await;
+                        attempts += 1;
+                        let delay = backoff.max(retry_after.unwrap_or_default());
+                        tracing::warn!(
+                            offset,
+                            attempts,
+                            reason,
+                            ?delay,
+                            "delivery failed, retrying"
+                        );
+                        sleep(delay).await;
                         backoff = (backoff * 2).min(Duration::from_secs(30));
                     }
                     Err(Failure::Stop(error)) => {
@@ -279,6 +302,8 @@ pub async fn run(
                     }
                 }
             }
+        } else {
+            tracing::trace!(offset, source = %record.source, "skipped record for unconfigured source");
         }
         cursor.advance(offset)?;
     }
