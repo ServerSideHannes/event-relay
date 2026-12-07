@@ -43,7 +43,7 @@ helm upgrade --install event-relay oci://ghcr.io/serversidehannes/charts/event-r
 kubectl port-forward svc/event-relay-ingest 3049:3049
 ```
 
-The chart defaults to `analytics.events`; change it with `kafka.topic`. For browser access, set `ingress.host` and, if needed, `ingress.className`, `ingress.tlsSecret`, and `ingest.corsOrigins`. Supply DNS and the TLS Secret separately. Use the collector host at its root path, or configure your gateway to rewrite paths before forwarding.
+The chart defaults to `analytics.events`; change it with `kafka.topic`. For browser access, set `ingress.host` and, if needed, `ingress.className`, `ingress.tlsSecret`, and `ingest.corsOrigins`. Supply DNS and the TLS Secret separately. On Traefik, set `ingress.traefik.enabled=true` to render an IngressRoute instead (`ingress.className` is ignored) that exposes only `GET /p.js` and `OPTIONS`/`POST` on `/api/s/{page,track,identify,group}`; set `ingress.traefik.writeKeyId` to also require `X-Write-Key` to start with `<id>:`. Use the collector host at its root path, or configure your gateway to rewrite paths before forwarding.
 
 To enable a worker, create a Secret with the sink settings and `ANALYTICS_DELIVERY_SOURCES` (see below). For example, use `--set-string workers.clickhouse-json=event-relay-clickhouse` on the Helm command. The chart supports `clickhouse-json`, `clickhouse`, and `mixpanel`. Create the destination table before enabling ClickHouse. Each enabled worker gets a separate PVC; set `cursor.storageClassName` if the cluster has no default StorageClass. Uninstall retains these PVCs to preserve offsets.
 

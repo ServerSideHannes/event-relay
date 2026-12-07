@@ -21,6 +21,10 @@ ingress:
   host: ""
   className: ""
   tlsSecret: ""
+  traefik:
+    enabled: false
+    entryPoints: [websecure]
+    writeKeyId: ""
 
 resources:
   requests:
