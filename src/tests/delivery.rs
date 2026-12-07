@@ -260,6 +260,69 @@ async fn json_payload_accepts_open_ended_events() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated ClickHouse"]
+async fn evolves_only_allowed_clickhouse_string_columns() -> Result<()> {
+    let ch = env::var("TEST_CLICKHOUSE_URL")?;
+    let table = format!("events_{}", uuid::Uuid::new_v4().simple());
+    sql(
+        &ch,
+        &format!(
+            "CREATE TABLE default.{table} (message_id String, timestamp DateTime64(6),
+             type String, event String) ENGINE = MergeTree ORDER BY message_id"
+        ),
+    )
+    .await?;
+    let sink = ClickHouse::new(
+        &ch,
+        "default".into(),
+        table.clone(),
+        Some(("analytics-test".into(), "analytics-test".into())),
+    )?;
+    let event = |id, properties| {
+        json!({"messageId": id, "type": "track", "event": "exposure",
+               "timestamp": "2026-01-02T03:04:05Z", "properties": properties})
+        .as_object()
+        .unwrap()
+        .clone()
+    };
+
+    let first = event("01", json!({"experiment_new-hero": "variant"}));
+    assert!(sink.deliver(std::slice::from_ref(&first)).await.is_err());
+    let sink = sink.with_string_column_prefixes("experiment_")?;
+    sink.deliver(&[first, event("02", json!({}))])
+        .await
+        .expect("add the first matching column and deliver the batch");
+    sink.deliver(&[event("03", json!({"experiment_next": "control"}))])
+        .await
+        .expect("refresh the column cache for the next new column");
+    for properties in [
+        json!({"unmanaged": "no"}),
+        json!({"experiment_number": 1}),
+        json!({"experiment_bad\u{0060}": "no"}),
+        Value::Object(
+            (0..65)
+                .map(|id| (format!("experiment_bulk_{id}"), json!("no")))
+                .collect(),
+        ),
+    ] {
+        assert!(sink.deliver(&[event("04", properties)]).await.is_err());
+    }
+    assert_eq!(
+        sql(&ch, &format!(
+            "SELECT message_id, `experiment_new-hero`, experiment_next FROM default.{table} ORDER BY message_id"
+        )).await?,
+        "01\tvariant\t\n02\t\t\n03\t\tcontrol"
+    );
+    assert_eq!(
+        sql(&ch, &format!(
+            "SELECT count() FROM system.columns WHERE database = 'default' AND table = '{table}'"
+        )).await?,
+        "6"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires isolated Kafka and ClickHouse"]
 async fn local_delivery_contract() -> Result<()> {
     let bootstrap = env::var("TEST_KAFKA_BOOTSTRAP_SERVERS")?;

@@ -1,8 +1,11 @@
-use std::env;
+use std::{collections::BTreeSet, env};
 
 use anyhow::{Context, Result, ensure};
-use reqwest::{Client, Url};
+use axum::body::Bytes;
+use reqwest::{Client, RequestBuilder, Url};
+use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::Mutex;
 
 use super::{DeliveryResult, Event, Failure, accepted, endpoint, http, text};
 
@@ -13,6 +16,15 @@ pub struct ClickHouse {
     client: Client,
     auth: Option<(String, String)>,
     json_payload: bool,
+    string_column_prefixes: Vec<String>,
+    columns: Mutex<Option<BTreeSet<String>>>,
+}
+
+const MAX_MANAGED_COLUMNS: usize = 64;
+
+#[derive(Deserialize)]
+struct Column {
+    name: String,
 }
 
 impl ClickHouse {
@@ -49,7 +61,20 @@ impl ClickHouse {
             client: http()?,
             auth,
             json_payload: false,
+            string_column_prefixes: Vec::new(),
+            columns: Mutex::new(None),
         })
+    }
+
+    pub fn with_string_column_prefixes(mut self, prefixes: &str) -> Result<Self> {
+        for prefix in prefixes.split_whitespace() {
+            ensure!(
+                prefix.len() >= 2 && prefix.ends_with('_') && column_identifier(prefix),
+                "invalid ClickHouse string column prefix"
+            );
+            self.string_column_prefixes.push(prefix.into());
+        }
+        Ok(self)
     }
 
     pub fn with_json_payload(mut self) -> Self {
@@ -70,55 +95,141 @@ impl ClickHouse {
         if events.is_empty() {
             return Ok(());
         }
-        let mut rows = Vec::new();
-        for event in events {
-            let encoded = if self.json_payload {
-                serde_json::to_writer(&mut rows, event)
-            } else {
-                serde_json::to_writer(&mut rows, &row(event)?)
-            };
-            encoded.context("could not encode warehouse row")?;
-            rows.push(b'\n');
-        }
-        let columns = if self.json_payload {
-            "(payload) FORMAT JSONAsString"
+        let flat;
+        let (rows, format) = if self.json_payload {
+            (events, "(payload) FORMAT JSONAsString")
         } else {
-            "FORMAT JSONEachRow"
+            flat = events.iter().map(row).collect::<Result<Vec<_>>>()?;
+            if !self.string_column_prefixes.is_empty() {
+                self.ensure_columns(&flat).await?;
+            }
+            (flat.as_slice(), "FORMAT JSONEachRow")
         };
-        let sql = format!("INSERT INTO `{}`.`{}` {columns}", self.database, self.table);
-        let mut request = self
+        let mut body = Vec::new();
+        for row in rows {
+            serde_json::to_writer(&mut body, row).context("could not encode warehouse row")?;
+            body.push(b'\n');
+        }
+        let sql = format!("INSERT INTO `{}`.`{}` {format}", self.database, self.table);
+        command(
+            self.request()
+                .query(&[
+                    ("query", sql.as_str()),
+                    ("date_time_input_format", "best_effort"),
+                    ("input_format_skip_unknown_fields", "0"),
+                    ("async_insert", "0"),
+                ])
+                .body(body),
+        )
+        .await
+    }
+
+    fn request(&self) -> RequestBuilder {
+        let request = self
             .client
             .post(self.url.clone())
-            .query(&[
-                ("query", sql.as_str()),
-                ("date_time_input_format", "best_effort"),
-                ("input_format_skip_unknown_fields", "0"),
-                ("wait_end_of_query", "1"),
-                ("async_insert", "0"),
-            ])
-            .body(rows);
+            .query(&[("wait_end_of_query", "1")]);
         if let Some((user, password)) = &self.auth {
-            request = request.basic_auth(user, Some(password));
+            request.basic_auth(user, Some(password))
+        } else {
+            request
         }
-        let response = accepted(request).await?;
-        if response
-            .headers()
-            .contains_key("x-clickhouse-exception-code")
+    }
+
+    fn manages(&self, name: &str) -> bool {
+        self.string_column_prefixes
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    }
+
+    async fn ensure_columns(&self, rows: &[Event]) -> DeliveryResult<()> {
+        let mut cache = self.columns.lock().await;
+        let fields = || rows.iter().flat_map(|row| row.iter());
+        if cache
+            .as_ref()
+            .is_some_and(|known| fields().all(|(name, _)| known.contains(name)))
         {
-            return Err(Failure::Retry("ClickHouse returned an exception", None));
+            return Ok(());
         }
-        let result = response
-            .bytes()
-            .await
-            .map_err(|_| Failure::Retry("ClickHouse response lost", None))?;
-        if !result.iter().all(u8::is_ascii_whitespace) {
-            return Err(Failure::Retry(
-                "unexpected ClickHouse insert response",
-                None,
-            ));
+
+        let sql = "SELECT name FROM system.columns WHERE database = {db:String} AND table = {tbl:String} FORMAT JSONEachRow";
+        let response = body(
+            self.request()
+                .query(&[
+                    ("param_db", self.database.as_str()),
+                    ("param_tbl", self.table.as_str()),
+                ])
+                .body(sql),
+        )
+        .await?;
+        let mut known = serde_json::Deserializer::from_slice(&response)
+            .into_iter::<Column>()
+            .map(|column| column.map(|column| column.name))
+            .collect::<Result<BTreeSet<_>, _>>()
+            .context("invalid ClickHouse column metadata")?;
+        if known.is_empty() {
+            return Err(anyhow::anyhow!("ClickHouse destination has no visible columns").into());
         }
+
+        let mut additions = BTreeSet::new();
+        for (name, value) in fields().filter(|(name, _)| !known.contains(*name)) {
+            if !(self.manages(name) && column_identifier(name) && value.is_string()) {
+                return Err(anyhow::anyhow!(
+                    "unknown ClickHouse column is not eligible for automatic String columns"
+                )
+                .into());
+            }
+            additions.insert(name.as_str());
+        }
+        if !additions.is_empty() {
+            if known.iter().filter(|name| self.manages(name)).count() + additions.len()
+                > MAX_MANAGED_COLUMNS
+            {
+                return Err(
+                    anyhow::anyhow!("ClickHouse automatic String column limit reached").into(),
+                );
+            }
+            let changes = additions
+                .iter()
+                .map(|name| format!("ADD COLUMN IF NOT EXISTS `{name}` String"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("ALTER TABLE `{}`.`{}` {changes}", self.database, self.table);
+            command(self.request().query(&[("alter_sync", "2")]).body(sql)).await?;
+            known.extend(additions.into_iter().map(str::to_owned));
+        }
+        *cache = Some(known);
         Ok(())
     }
+}
+
+fn column_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+async fn body(request: RequestBuilder) -> DeliveryResult<Bytes> {
+    let response = accepted(request).await?;
+    if response
+        .headers()
+        .contains_key("x-clickhouse-exception-code")
+    {
+        return Err(Failure::Retry("ClickHouse returned an exception", None));
+    }
+    response
+        .bytes()
+        .await
+        .map_err(|_| Failure::Retry("ClickHouse response lost", None))
+}
+
+async fn command(request: RequestBuilder) -> DeliveryResult<()> {
+    if !body(request).await?.iter().all(u8::is_ascii_whitespace) {
+        return Err(Failure::Retry("unexpected ClickHouse write response", None));
+    }
+    Ok(())
 }
 
 fn row(event: &Event) -> Result<Event> {
