@@ -1,5 +1,7 @@
 image: ghcr.io/serversidehannes/event-relay:edge@sha256:fdd1726b878cbcbbce8d8da84122b0991b53c24745adaf7f743651f40f97845d
 
+logLevel: ""
+
 kafka:
   bootstrapServers: ""
   topic: analytics.events

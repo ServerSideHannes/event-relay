@@ -86,6 +86,10 @@ spec:
               value: {{ $bootstrap | quote }}
             - name: ANALYTICS_KAFKA_TOPIC
               value: {{ $topic | quote }}
+            {{- with $.Values.logLevel }}
+            - name: RUST_LOG
+              value: {{ . | quote }}
+            {{- end }}
             {{- if $ingest }}
             - name: ANALYTICS_CORS_ORIGINS
               value: {{ $.Values.ingest.corsOrigins | quote }}
