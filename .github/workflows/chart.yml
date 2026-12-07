@@ -1,0 +1,28 @@
+name: Publish Helm chart
+
+on:
+  push:
+    tags: ['chart-v*']
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Lint, package, and publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chart=charts/event-relay
+          version=$(awk '$1 == "version:" {print $2}' "$chart/Chart.yaml")
+          test "$GITHUB_REF_NAME" = "chart-v$version"
+          helm lint "$chart" --set-string kafka.bootstrapServers=kafka:9092
+          helm package "$chart" --destination "$RUNNER_TEMP"
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm push "$RUNNER_TEMP/event-relay-$version.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
