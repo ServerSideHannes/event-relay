@@ -1,0 +1,11 @@
+apiVersion: v2
+name: event-relay
+description: Event collection and delivery through Kafka
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/ServerSideHannes/event-relay
+sources:
+  - https://github.com/ServerSideHannes/event-relay
+annotations:
+  org.opencontainers.image.source: https://github.com/ServerSideHannes/event-relay

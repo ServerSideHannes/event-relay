@@ -9,23 +9,41 @@ Create a dedicated Kafka topic with **one partition** and configure retention fo
 ```sh
 export ANALYTICS_KAFKA_BOOTSTRAP_SERVERS=kafka:9092
 export ANALYTICS_KAFKA_TOPIC=analytics.events
-export ANALYTICS_SOURCES='[{"id":"demo","key":"demo-only","client":"browser"}]'
+export ANALYTICS_SOURCES='[{"id":"demo","key":"demo:fixture","client":"browser"}]'
 
 docker run --rm --network analytics -p 127.0.0.1:3049:3049 \
   -e ANALYTICS_KAFKA_BOOTSTRAP_SERVERS -e ANALYTICS_KAFKA_TOPIC -e ANALYTICS_SOURCES \
   ghcr.io/serversidehannes/event-relay:edge
 ```
 
-This example assumes the `analytics` Docker network and broker already exist. For repeatable deploys, pin the image by digest. Use your own write keys outside the example and terminate TLS at a reverse proxy. Browser keys are exposed to browser clients; use different keys for server sources. Set `ANALYTICS_CORS_ORIGINS` to a space-separated list of allowed browser origins when the collector is cross-origin.
+This example assumes the `analytics` Docker network and broker already exist. For repeatable deploys, pin the image by digest. Use your own write keys outside the example and terminate TLS at a reverse proxy. The browser SDK requires `key:secret` format. Browser keys are exposed to browser clients; use different keys for server sources. Set `ANALYTICS_CORS_ORIGINS` to a space-separated list of allowed browser origins when the collector is cross-origin.
 
 ```sh
-key=demo-only
+key=demo:fixture
 curl -fsS http://localhost:3049/api/s/track \
   -H 'Content-Type: application/json' -H "X-Write-Key: $key" \
   --data '{"event":"demo","anonymousId":"visitor","properties":{"plan":"test"}}'
 ```
 
+To use the browser SDK, load `<script async src="http://localhost:3049/p.js" data-write-key="demo:fixture"></script>` from an allowed origin. The SDK tracks the initial page view; use `window.jitsuQ` to register a callback and send additional events.
+
 Server sources use `POST /v1/batch` with `{"batch":[{"type":"track","event":"demo","userId":"test"}]}` and a server write key. `/ready` checks Kafka, not delivery to a sink.
+
+## Kubernetes
+
+The [Helm chart](charts/event-relay) runs on amd64 nodes. Create the Kafka topic before installing. In the same namespace as the release, create a Secret containing your source configuration. These commands use a disposable write key:
+
+```sh
+kubectl create secret generic event-relay-ingest \
+  --from-literal='ANALYTICS_SOURCES=[{"id":"demo","key":"demo:fixture","client":"browser"}]'
+helm upgrade --install event-relay oci://ghcr.io/serversidehannes/charts/event-relay \
+  --version 0.1.0 --set-string kafka.bootstrapServers=kafka:9092
+kubectl port-forward svc/event-relay-ingest 3049:3049
+```
+
+The chart defaults to `analytics.events`; change it with `kafka.topic`. For browser access, set `ingress.host` and, if needed, `ingress.className`, `ingress.tlsSecret`, and `ingest.corsOrigins`. Supply DNS and the TLS Secret separately. Use the collector host at its root path, or configure your gateway to rewrite paths before forwarding.
+
+To enable a worker, create a Secret with the sink settings and `ANALYTICS_DELIVERY_SOURCES` (see below). For example, use `--set-string workers.clickhouse-json=event-relay-clickhouse` on the Helm command. The chart supports `clickhouse-json`, `clickhouse`, and `mixpanel`. Create the destination table before enabling ClickHouse. Each enabled worker gets a separate PVC; set `cursor.storageClassName` if the cluster has no default StorageClass. Uninstall retains these PVCs to preserve offsets.
 
 ## Deliver
 
