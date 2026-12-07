@@ -1,0 +1,28 @@
+{{- if and .Values.ingress.traefik.enabled .Values.ingress.host }}
+{{- $key := .Values.ingress.traefik.writeKeyId }}
+{{- if and $key (not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9_-]*$" $key)) }}
+{{- fail "ingress.traefik.writeKeyId must be a browser key ID, not the full write key" }}
+{{- end }}
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: {{ .Release.Name }}-ingest
+spec:
+  entryPoints:
+    {{- toYaml .Values.ingress.traefik.entryPoints | nindent 4 }}
+  routes:
+    - kind: Rule
+      match: >-
+        Host(`{{ .Values.ingress.host }}`) &&
+        ((Method(`GET`) && Path(`/p.js`)) ||
+        (PathRegexp(`^/api/s/(page|track|identify|group)$`) &&
+        (Method(`OPTIONS`) ||
+        (Method(`POST`){{ if $key }} && HeaderRegexp(`X-Write-Key`, `^{{ $key }}:`){{ end }}))))
+      services:
+        - name: {{ .Release.Name }}-ingest
+          port: http
+  {{- with .Values.ingress.tlsSecret }}
+  tls:
+    secretName: {{ . | quote }}
+  {{- end }}
+{{- end }}
