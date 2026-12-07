@@ -1,0 +1,48 @@
+name: Test
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Lint the chart and check its rendered topology
+        run: |
+          helm lint charts/event-relay --set-string kafka.bootstrapServers=kafka:9092
+          charts/event-relay/tests/render.sh
+      - name: Start disposable Kafka and ClickHouse
+        run: |
+          docker run -d --name test-kafka -p 127.0.0.1:19092:9092 \
+            -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+            -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:19092 \
+            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+            -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+            apache/kafka:4.2.0
+          docker run -d --name test-clickhouse -p 127.0.0.1:18123:8123 \
+            -e CLICKHOUSE_USER=analytics-test -e CLICKHOUSE_PASSWORD=analytics-test \
+            -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
+            clickhouse/clickhouse-server:latest
+          for _ in $(seq 60); do
+            docker logs test-kafka 2>&1 | grep -q 'Kafka Server started' &&
+              curl -fsS -u analytics-test:analytics-test 'http://127.0.0.1:18123/?query=SELECT+1' >/dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          echo "Kafka or ClickHouse did not start" >&2
+          exit 1
+      - name: Run all tests, including failover
+        env:
+          TEST_KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:19092
+          TEST_KAFKA_CONTAINER: test-kafka
+          TEST_CLICKHOUSE_URL: http://127.0.0.1:18123
+        run: cargo test --locked -- --include-ignored --test-threads=1
