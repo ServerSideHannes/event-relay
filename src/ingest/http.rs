@@ -13,6 +13,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -28,6 +29,7 @@ pub struct State {
     pub script: Bytes,
     pub stream: Stream,
     pub slots: Semaphore,
+    pub trusted_proxies: Vec<IpNet>,
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
@@ -293,6 +295,30 @@ pub async fn sdk(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) ->
         .into_response()
 }
 
+fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr {
+    let peer = peer.to_canonical();
+    let is_trusted = |ip| trusted.iter().any(|network| network.contains(&ip));
+    if is_trusted(peer) {
+        let forwarded = headers.get_all("x-forwarded-for");
+        let mut values = forwarded.iter();
+        if let Some(value) = values.next()
+            && values.next().is_none()
+            && let Ok(forwarded) = value.to_str()
+        {
+            for hop in forwarded.rsplit(',') {
+                let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+                    return peer;
+                };
+                let ip = ip.to_canonical();
+                if !is_trusted(ip) {
+                    return ip;
+                }
+            }
+        }
+    }
+    peer
+}
+
 pub async fn single(
     AxumState(state): AxumState<Arc<State>>,
     Path(kind): Path<String>,
@@ -303,7 +329,8 @@ pub async fn single(
     let source = authenticate(&state, &headers, None, Client::Browser)?;
     let fields = parse(&headers, &body)?;
     let retain_mask = nonempty(&fields, "writeKey") == Some(source.masked_key.as_str());
-    let mut event = normalize(fields, &kind, None, &headers, peer.ip(), Utc::now())?;
+    let ip = client_ip(peer.ip(), &headers, &state.trusted_proxies);
+    let mut event = normalize(fields, &kind, None, &headers, ip, Utc::now())?;
     if retain_mask {
         event.insert("writeKey".into(), json!(source.masked_key));
     }
@@ -319,18 +346,12 @@ pub async fn segment(
 ) -> Outcome {
     let mut batch: Batch = parse(&headers, &body)?;
     let source = authenticate(&state, &headers, batch.write_key.as_deref(), Client::Server)?;
+    let ip = client_ip(peer.ip(), &headers, &state.trusted_proxies);
     let now = Utc::now();
     let mut events = Vec::with_capacity(batch.batch.len());
     for event in std::mem::take(&mut batch.batch) {
         let kind = nonempty(&event, "type").unwrap_or_default().to_owned();
-        events.push(normalize(
-            event,
-            &kind,
-            Some(&batch),
-            &headers,
-            peer.ip(),
-            now,
-        )?);
+        events.push(normalize(event, &kind, Some(&batch), &headers, ip, now)?);
     }
     let count = events.len();
     publish(&state, source, events).await?;
@@ -366,4 +387,27 @@ async fn publish(
         .publish(&payload)
         .await
         .map_err(|_| unavailable())
+}
+
+#[test]
+fn forwarding_requires_a_trusted_peer_and_uses_the_rightmost_untrusted_hop() {
+    let proxy = "10.1.0.2".parse().unwrap();
+    let client: IpAddr = "192.0.2.2".parse().unwrap();
+    let peer = "::ffff:10.1.0.1".parse().unwrap();
+    let trusted = ["10.1.0.0/28".parse().unwrap()];
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        "198.51.100.1, 192.0.2.2, 10.1.0.2".parse().unwrap(),
+    );
+    assert_eq!(client_ip(peer, &headers, &trusted), client);
+    assert_eq!(client_ip(peer, &headers, &[]), peer.to_canonical());
+    let direct = "203.0.113.1".parse().unwrap();
+    assert_eq!(client_ip(direct, &headers, &trusted), direct);
+    headers.append("x-forwarded-for", "198.51.100.2".parse().unwrap());
+    assert_eq!(client_ip(proxy, &headers, &trusted), proxy);
+    headers.insert("x-forwarded-for", "192.0.2.2, unknown".parse().unwrap());
+    assert_eq!(client_ip(proxy, &headers, &trusted), proxy);
+    headers.insert("x-forwarded-for", "10.1.0.3".parse().unwrap());
+    assert_eq!(client_ip(proxy, &headers, &trusted), proxy);
 }

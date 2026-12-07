@@ -92,6 +92,7 @@ async fn broker_contract() -> Result<()> {
         Source::load(SOURCES)?,
         script.clone(),
         vec!["https://example.test".parse()?],
+        vec![],
     );
     tokio::spawn(async move {
         axum::serve(

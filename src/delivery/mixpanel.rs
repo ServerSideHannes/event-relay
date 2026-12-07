@@ -15,10 +15,21 @@ pub struct Mixpanel {
     auth: (String, String),
     group_key: String,
     client: Client,
+    filter_bots: bool,
+    send_identify_events: bool,
 }
 
 impl Mixpanel {
     pub fn from_env() -> Result<Self> {
+        let read_flag = |name| match env::var(name) {
+            Ok(value) => value
+                .parse::<bool>()
+                .with_context(|| format!("invalid {name}")),
+            Err(env::VarError::NotPresent) => Ok(false),
+            Err(error) => Err(error.into()),
+        };
+        let filter_bots = read_flag("ANALYTICS_MIXPANEL_FILTER_BOTS")?;
+        let send_identify_events = read_flag("ANALYTICS_MIXPANEL_SEND_IDENTIFY_EVENTS")?;
         Self::new(
             &env::var("ANALYTICS_SINK_URL")?,
             env::var("ANALYTICS_MIXPANEL_PROJECT_ID")?,
@@ -29,6 +40,7 @@ impl Mixpanel {
             ),
             env::var("ANALYTICS_MIXPANEL_GROUP_KEY")?,
         )
+        .map(|sink| sink.with_options(filter_bots, send_identify_events))
     }
 
     pub fn new(
@@ -56,7 +68,15 @@ impl Mixpanel {
             auth,
             group_key,
             client: http()?,
+            filter_bots: false,
+            send_identify_events: false,
         })
+    }
+
+    pub fn with_options(mut self, filter_bots: bool, send_identify_events: bool) -> Self {
+        self.filter_bots = filter_bots;
+        self.send_identify_events = send_identify_events;
+        self
     }
 
     pub fn identity(&self) -> String {
@@ -69,12 +89,18 @@ impl Mixpanel {
     pub async fn deliver(&self, events: &[Event]) -> DeliveryResult<()> {
         let mut batch = Vec::new();
         for event in events {
+            if self.filter_bots && is_bot(event) {
+                continue;
+            }
             match text(event, "type") {
                 Some("track" | "page") => batch.push(self.track_event(event)?),
                 Some("identify") => {
                     self.import(&batch).await?;
                     batch.clear();
                     self.identify(event).await?;
+                    if self.send_identify_events {
+                        batch.push(self.track_event(event)?);
+                    }
                 }
                 Some("group") => {
                     self.import(&batch).await?;
@@ -149,10 +175,10 @@ impl Mixpanel {
             )?
             .timestamp_millis())
         };
-        let name = if text(event, "type") == Some("page") {
-            "$mp_web_page_view"
-        } else {
-            text(event, "event").context("missing Mixpanel event name")?
+        let name = match text(event, "type") {
+            Some("page") => "$mp_web_page_view",
+            Some("identify") => "Identify",
+            _ => text(event, "event").context("missing Mixpanel event name")?,
         };
         let id = text(event, "messageId").context("missing Mixpanel messageId")?;
         props.insert("distinct_id".into(), json!(distinct));
@@ -261,6 +287,19 @@ impl Mixpanel {
         }
         Ok(())
     }
+}
+
+fn is_bot(event: &Event) -> bool {
+    let Some(ua) = event
+        .get("context")
+        .and_then(|ctx| ctx["userAgent"].as_str())
+    else {
+        return false;
+    };
+    let ua = ua.to_ascii_lowercase();
+    ["bot", "spider", "headless", "crawler", "uptimia"]
+        .iter()
+        .any(|keyword| ua.contains(keyword))
 }
 
 async fn json_reply(response: reqwest::Response) -> DeliveryResult<Value> {
