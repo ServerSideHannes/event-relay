@@ -12,7 +12,7 @@ use axum::{
 use ipnet::IpNet;
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::Semaphore};
-use tower_http::{cors::CorsLayer, decompression::RequestDecompressionLayer};
+use tower_http::{cors::CorsLayer, decompression::RequestDecompressionLayer, trace::TraceLayer};
 
 pub(super) use self::http::Source;
 use self::http::State;
@@ -24,6 +24,7 @@ pub(super) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) async fn serve() -> Result<()> {
     let sources = Source::load(&env::var("ANALYTICS_SOURCES")?)?;
+    tracing::info!(count = sources.len(), "loaded sources");
     let script =
         std::fs::read(env::var("ANALYTICS_SDK_FILE")?).context("read pinned browser SDK")?;
     anyhow::ensure!(
@@ -51,16 +52,22 @@ pub(super) async fn serve() -> Result<()> {
             .all(|network| network.prefix_len() != 0),
         "trusting every proxy is not allowed"
     );
+    tracing::info!(
+        cors_origins = origins.len(),
+        trusted_proxies = trusted_proxies.len(),
+        "ingest configured"
+    );
     let router = app(stream, sources, script.into(), origins, trusted_proxies);
     let bind = env::var("ANALYTICS_BIND").unwrap_or_else(|_| "127.0.0.1:3049".into());
     let listener = TcpListener::bind(bind).await?;
-    eprintln!("analytics ingest listening on {}", listener.local_addr()?);
+    tracing::info!(addr = %listener.local_addr()?, "ingest listening");
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown())
     .await?;
+    tracing::info!("ingest shut down");
     Ok(())
 }
 
@@ -92,6 +99,7 @@ pub(super) fn app(
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(RequestDecompressionLayer::new().gzip(true))
         .layer(cors)
+        .layer(TraceLayer::new_for_http())
         .with_state(Arc::new(State {
             sources,
             script,
@@ -106,8 +114,8 @@ async fn shutdown() {
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
         tokio::select! {
-            _ = term.recv() => (),
-            _ = tokio::signal::ctrl_c() => (),
+            _ = term.recv() => tracing::info!("received SIGTERM, shutting down"),
+            _ = tokio::signal::ctrl_c() => tracing::info!("received SIGINT, shutting down"),
         }
         return;
     }

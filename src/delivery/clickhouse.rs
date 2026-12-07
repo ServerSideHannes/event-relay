@@ -196,6 +196,7 @@ impl ClickHouse {
                 .join(", ");
             let sql = format!("ALTER TABLE `{}`.`{}` {changes}", self.database, self.table);
             command(self.request().query(&[("alter_sync", "2")]).body(sql)).await?;
+            tracing::info!(table = %self.table, columns = ?additions, "added ClickHouse String columns");
             known.extend(additions.into_iter().map(str::to_owned));
         }
         *cache = Some(known);
@@ -217,6 +218,10 @@ async fn body(request: RequestBuilder) -> DeliveryResult<Bytes> {
         .headers()
         .contains_key("x-clickhouse-exception-code")
     {
+        tracing::warn!(
+            code = ?response.headers().get("x-clickhouse-exception-code"),
+            "ClickHouse returned an exception"
+        );
         return Err(Failure::Retry("ClickHouse returned an exception", None));
     }
     response

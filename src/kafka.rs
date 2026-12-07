@@ -67,6 +67,7 @@ impl Stream {
             .set("message.max.bytes", "2162688")
             .set("message.timeout.ms", "4500")
             .create()?;
+        tracing::info!(topic = %topic, bootstrap = %bootstrap, "Kafka producer configured");
         Ok(Self {
             topic,
             producer,
@@ -90,7 +91,8 @@ impl Stream {
     }
 
     pub async fn ready(&self) -> bool {
-        if self.check_topic().await.is_err() {
+        if let Err(error) = self.check_topic().await {
+            tracing::warn!(topic = %self.topic, error = format!("{error:#}"), "Kafka readiness check failed");
             return false;
         }
         self.validated.get_or_init(|| async {}).await;
