@@ -38,3 +38,16 @@ jobs:
           helm lint "$chart" --set-string kafka.bootstrapServers=kafka:9092
           helm package "$chart" --destination "$RUNNER_TEMP"
           helm push "$RUNNER_TEMP/event-relay-$version.tgz" "$registry"
+      - name: Trigger the Renovate run that deploys this release
+        env:
+          TOKEN: ${{ secrets.DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::notice::DISPATCH_TOKEN is not set; skipping the Renovate dispatch"
+            exit 0
+          fi
+          curl -fsS --retry 3 -X POST \
+            "https://ocean.ghe.com/api/v3/repos/oceanio/argocd-internal-services/actions/workflows/renovate.yaml/dispatches" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -d '{"ref":"main"}'
