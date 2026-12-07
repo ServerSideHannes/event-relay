@@ -47,6 +47,8 @@ To enable a worker, create a Secret with the sink settings and `ANALYTICS_DELIVE
 
 If you use External Secrets Operator, set `externalSecrets.<name>` to an ExternalSecret `spec` and use the resulting Secret name for the ingest or worker configuration. Set `workerInitContainers.<mode>` to a list of Kubernetes init containers if a worker needs a startup task. Leave both unset when the Secrets and destination tables already exist.
 
+To publish a chart release, bump its `version` in `charts/event-relay/Chart.yaml` and merge to `main`. Published versions are not overwritten.
+
 ## Deliver
 
 Run a separate instance of the same image with one of these commands. Give each worker a separate persistent cursor file and write access to its directory. Set `ANALYTICS_KAFKA_BOOTSTRAP_SERVERS`, `ANALYTICS_KAFKA_TOPIC`, `ANALYTICS_DELIVERY_SOURCES` (space-separated source IDs), `ANALYTICS_DELIVERY_CURSOR` (absolute file path), and `ANALYTICS_SINK_URL`.
