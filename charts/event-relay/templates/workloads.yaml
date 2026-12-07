@@ -1,0 +1,113 @@
+{{- $bootstrap := required "kafka.bootstrapServers is required" .Values.kafka.bootstrapServers }}
+{{- $topic := required "kafka.topic is required" .Values.kafka.topic }}
+{{- range $sink, $_ := .Values.workers }}
+{{- if not (has $sink (list "clickhouse-json" "clickhouse" "mixpanel")) }}
+{{- fail (printf "unsupported worker: %s" $sink) }}
+{{- end }}
+{{- end }}
+{{- range $mode, $secret := merge (dict "ingest" .Values.ingest.configSecret) .Values.workers }}
+{{- $ingest := eq $mode "ingest" }}
+{{- $name := printf "%s-%s" $.Release.Name $mode }}
+{{- if not $ingest }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $.Values.cursor.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $.Values.cursor.size }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+spec:
+  replicas: 1
+  {{- if not $ingest }}
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: event-relay
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+      app.kubernetes.io/component: {{ $mode }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: event-relay
+        app.kubernetes.io/instance: {{ $.Release.Name }}
+        app.kubernetes.io/component: {{ $mode }}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+        {{- if not $ingest }}
+        fsGroup: 65532
+        {{- end }}
+      containers:
+        - name: event-relay
+          image: {{ $.Values.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml $.Values.resources | nindent 12 }}
+          envFrom:
+            - secretRef:
+                name: {{ required (printf "%s needs a configuration Secret name" $mode) $secret | quote }}
+          env:
+            - name: ANALYTICS_KAFKA_BOOTSTRAP_SERVERS
+              value: {{ $bootstrap | quote }}
+            - name: ANALYTICS_KAFKA_TOPIC
+              value: {{ $topic | quote }}
+            {{- if $ingest }}
+            - name: ANALYTICS_CORS_ORIGINS
+              value: {{ $.Values.ingest.corsOrigins | quote }}
+            {{- else }}
+            - name: ANALYTICS_DELIVERY_CURSOR
+              value: /var/lib/event-relay/cursor.json
+            {{- end }}
+          {{- if $ingest }}
+          ports:
+            - name: http
+              containerPort: 3049
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            timeoutSeconds: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+          {{- else }}
+          args: [deliver, {{ $mode | quote }}]
+          volumeMounts:
+            - name: cursor
+              mountPath: /var/lib/event-relay
+          {{- end }}
+      {{- if not $ingest }}
+      volumes:
+        - name: cursor
+          persistentVolumeClaim:
+            claimName: {{ $name }}
+      {{- end }}
+{{- end }}

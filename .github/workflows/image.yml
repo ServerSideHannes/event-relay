@@ -1,0 +1,44 @@
+name: Publish container image
+
+on:
+  push:
+    branches: [main]
+    tags: [edge]
+    paths:
+      - .github/workflows/image.yml
+      - Dockerfile
+      - .dockerignore
+      - Cargo.*
+      - LICENSE
+      - licenses/**
+      - src/**
+      - '!src/tests/**'
+
+concurrency:
+  group: publish-image
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build and publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64 --push \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "$image:$GITHUB_SHA" --tag "$image:edge" \
+            --metadata-file "$RUNNER_TEMP/image.json" .
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")
+          printf '\x60%s@%s\x60\n' "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"

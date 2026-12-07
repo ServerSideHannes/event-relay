@@ -1,0 +1,27 @@
+image: ghcr.io/serversidehannes/event-relay:edge@sha256:3158c0b5720c9ceda91e261418ae195f161801e3355f52405a3590650d1a6832
+
+kafka:
+  bootstrapServers: ""
+  topic: analytics.events
+
+ingest:
+  configSecret: event-relay-ingest
+  corsOrigins: ""
+
+workers: {}
+
+cursor:
+  size: 1Gi
+  storageClassName: ""
+
+ingress:
+  host: ""
+  className: ""
+  tlsSecret: ""
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
