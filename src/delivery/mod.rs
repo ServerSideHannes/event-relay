@@ -117,6 +117,7 @@ pub(super) struct DeliveryCounts {
     pub written: usize,
     pub bot_filtered: usize,
     pub profile_updates: usize,
+    pub unmapped_fields: usize,
 }
 
 impl Sink {
@@ -136,13 +137,11 @@ impl Sink {
 
     async fn deliver(&self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
         match self {
-            Self::ClickHouse(sink) => {
-                sink.deliver(events).await?;
-                Ok(DeliveryCounts {
-                    written: events.len(),
-                    ..DeliveryCounts::default()
-                })
-            }
+            Self::ClickHouse(sink) => Ok(DeliveryCounts {
+                written: events.len(),
+                unmapped_fields: sink.deliver(events).await?,
+                ..DeliveryCounts::default()
+            }),
             Self::Mixpanel(sink) => sink.deliver(events).await,
         }
     }
@@ -343,6 +342,7 @@ pub async fn run(
                             written = counts.written,
                             bot_filtered = counts.bot_filtered,
                             profile_updates = counts.profile_updates,
+                            unmapped_fields = counts.unmapped_fields,
                             "delivered"
                         );
                         break;
