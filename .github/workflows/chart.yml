@@ -2,7 +2,12 @@ name: Publish Helm chart
 
 on:
   push:
-    tags: ['chart-v*']
+    branches: [main]
+    paths:
+      - .github/workflows/chart.yml
+      - charts/event-relay/**
+
+concurrency: publish-chart
 
 permissions:
   contents: read
@@ -21,8 +26,15 @@ jobs:
         run: |
           chart=charts/event-relay
           version=$(awk '$1 == "version:" {print $2}' "$chart/Chart.yaml")
-          test "$GITHUB_REF_NAME" = "chart-v$version"
+          registry="oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if response=$(helm show chart "$registry/event-relay" --version "$version" 2>&1); then
+            echo "Chart $version is already published."
+            exit 0
+          elif [[ "$response" != *": not found" ]]; then
+            printf '%s\n' "$response" >&2
+            exit 1
+          fi
           helm lint "$chart" --set-string kafka.bootstrapServers=kafka:9092
           helm package "$chart" --destination "$RUNNER_TEMP"
-          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          helm push "$RUNNER_TEMP/event-relay-$version.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          helm push "$RUNNER_TEMP/event-relay-$version.tgz" "$registry"
