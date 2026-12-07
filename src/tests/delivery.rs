@@ -224,9 +224,14 @@ async fn mixpanel_filters_bots_and_emits_replayable_identify_events() -> Result<
     ]
     .map(|event| event.as_object().unwrap().clone());
     for _ in 0..2 {
-        sink.deliver(&events)
+        let counts = sink
+            .deliver(&events)
             .await
             .expect("filtered events must not block delivery");
+        assert_eq!(
+            (counts.written, counts.bot_filtered, counts.profile_updates),
+            (1, 1, 1)
+        );
     }
     server.abort();
     let requests = state.requests.lock().unwrap();
@@ -319,7 +324,7 @@ async fn evolves_only_allowed_clickhouse_string_columns() -> Result<()> {
         &ch,
         &format!(
             "CREATE TABLE default.{table} (message_id String, timestamp DateTime64(6),
-             type String, event String) ENGINE = MergeTree ORDER BY message_id"
+             type String, event String, credits_cost Int64) ENGINE = MergeTree ORDER BY message_id"
         ),
     )
     .await?;
@@ -336,6 +341,17 @@ async fn evolves_only_allowed_clickhouse_string_columns() -> Result<()> {
         .unwrap()
         .clone()
     };
+
+    let failure = sink
+        .deliver(&[event("00", json!({"credits_cost": 0.125}))])
+        .await
+        .unwrap_err();
+    let delivery::Failure::Stop(error) = failure else {
+        panic!("expected a terminal schema failure");
+    };
+    let message = format!("{error:#}");
+    assert!(message.contains("column=credits_cost expected=Int64 actual=fractional_number"));
+    assert!(!message.contains("0.125"));
 
     let first = event("01", json!({"experiment_new-hero": "variant"}));
     assert!(sink.deliver(std::slice::from_ref(&first)).await.is_err());
@@ -368,7 +384,7 @@ async fn evolves_only_allowed_clickhouse_string_columns() -> Result<()> {
         sql(&ch, &format!(
             "SELECT count() FROM system.columns WHERE database = 'default' AND table = '{table}'"
         )).await?,
-        "6"
+        "7"
     );
     Ok(())
 }

@@ -24,8 +24,8 @@ mod delivery;
 
 const SOURCES: &str = r#"[
     {"id":"app", "key":"test-browser", "client":"browser"},
-    {"id":"app", "key":"test-server", "client":"server"},
-    {"id":"website", "key":"test-website:test-secret", "client":"browser"}
+    {"id":"app", "key":"test-server", "client":"server", "producer":"backend"},
+    {"id":"website", "key":"test-website:test-secret", "client":"browser", "producer":"marketing"}
 ]"#;
 
 async fn create_topic(bootstrap: &str, topic: &str) -> Result<()> {
@@ -248,7 +248,10 @@ async fn broker_contract() -> Result<()> {
         TimeDelta::seconds(2)
     );
     assert_eq!(before[0]["events"][1]["userId"], "token");
+    assert_eq!(before[0]["producer"], "backend");
     assert_eq!(before[1]["source"], "website");
+    assert_eq!(before[1]["producer"], "marketing");
+    assert!(before[4].get("producer").is_none());
     assert_eq!(before[1]["events"][0]["properties"]["experiment_demo"], "a");
     assert_eq!(before[2]["events"][0]["traits"]["plan"], "trial");
     assert_eq!(before[3]["events"][0]["groupId"], "org");
@@ -309,6 +312,7 @@ async fn broker_contract() -> Result<()> {
 fn rejects_empty_or_ambiguous_source_settings() {
     assert!(Source::load("[]").is_err());
     assert!(Source::load(r#"[{"id":"app","key":"","client":"server"}]"#).is_err());
+    assert!(Source::load(r#"[{"id":"app","key":"test","client":"server","producer":"https://example.test/secret"}]"#).is_err());
     assert!(
         Source::load(
             r#"[

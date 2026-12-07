@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 use tokio::time::sleep;
 
 use self::{clickhouse::ClickHouse, mixpanel::Mixpanel};
+use crate::ingest::valid_producer;
 
 pub type Event = Map<String, Value>;
 
@@ -28,7 +29,17 @@ pub type Event = Map<String, Value>;
 struct Record {
     version: u8,
     source: String,
+    producer: Option<String>,
     events: Vec<Event>,
+}
+
+impl Record {
+    fn producer(&self) -> &str {
+        self.producer
+            .as_deref()
+            .filter(|label| valid_producer(label))
+            .unwrap_or("unknown")
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,7 +112,21 @@ pub enum Sink {
     Mixpanel(Mixpanel),
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct DeliveryCounts {
+    pub written: usize,
+    pub bot_filtered: usize,
+    pub profile_updates: usize,
+}
+
 impl Sink {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::ClickHouse(_) => "clickhouse",
+            Self::Mixpanel(_) => "mixpanel",
+        }
+    }
+
     fn identity(&self) -> String {
         match self {
             Self::ClickHouse(sink) => sink.identity(),
@@ -109,9 +134,15 @@ impl Sink {
         }
     }
 
-    async fn deliver(&self, events: &[Event]) -> DeliveryResult<()> {
+    async fn deliver(&self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
         match self {
-            Self::ClickHouse(sink) => sink.deliver(events).await,
+            Self::ClickHouse(sink) => {
+                sink.deliver(events).await?;
+                Ok(DeliveryCounts {
+                    written: events.len(),
+                    ..DeliveryCounts::default()
+                })
+            }
             Self::Mixpanel(sink) => sink.deliver(events).await,
         }
     }
@@ -162,6 +193,7 @@ pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Respon
     if status.is_success() {
         return Ok(response);
     }
+    let clickhouse_code = clickhouse_exception_code(&response);
     if status.is_server_error()
         || matches!(
             status,
@@ -179,7 +211,7 @@ pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Respon
                 })
             })
             .map(Duration::from_secs);
-        tracing::warn!(%status, ?retry_after, "sink returned retryable status");
+        tracing::warn!(%status, ?retry_after, ?clickhouse_code, "sink returned retryable status");
         let reason = if status == StatusCode::TOO_MANY_REQUESTS {
             "HTTP rate limit"
         } else {
@@ -187,9 +219,21 @@ pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Respon
         };
         return Err(Failure::Retry(reason, retry_after));
     }
-    Err(Failure::Stop(anyhow::anyhow!(
-        "sink returned HTTP {status}"
-    )))
+    let error = anyhow::anyhow!("sink returned HTTP {status}");
+    Err(Failure::Stop(match clickhouse_code {
+        Some(code) => error.context(format!("ClickHouse exception code {code}")),
+        None => error,
+    }))
+}
+
+fn clickhouse_exception_code(response: &Response) -> Option<u32> {
+    response
+        .headers()
+        .get("x-clickhouse-exception-code")?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
 }
 
 pub async fn from_env(kind: &str) -> Result<()> {
@@ -229,8 +273,10 @@ pub async fn run(
         serde_json::to_string(&(bootstrap, topic, sink.identity(), &sources))?,
     )?;
     let consumer = crate::kafka::reader(bootstrap, topic, cursor.state.next)?;
+    let sink_name = sink.name();
     tracing::info!(
         topic,
+        sink = sink_name,
         offset = cursor.state.next,
         sources = ?sources,
         cursor = %cursor.path.display(),
@@ -273,15 +319,32 @@ pub async fn run(
             "unsupported record version at offset {offset}"
         );
         if sources.contains(&record.source) {
+            let producer = record.producer();
             let mut backoff = Duration::from_millis(250);
             let mut attempts = 0u32;
             loop {
                 match sink.deliver(&record.events).await {
-                    Ok(()) => {
+                    Ok(counts) => {
                         if attempts > 0 {
-                            tracing::info!(offset, attempts, "delivery recovered");
+                            tracing::info!(
+                                offset,
+                                sink = sink_name,
+                                producer,
+                                attempts,
+                                "delivery recovered"
+                            );
                         }
-                        tracing::debug!(offset, source = %record.source, events = record.events.len(), "delivered");
+                        tracing::debug!(
+                            offset,
+                            sink = sink_name,
+                            source = %record.source,
+                            producer,
+                            processed = record.events.len(),
+                            written = counts.written,
+                            bot_filtered = counts.bot_filtered,
+                            profile_updates = counts.profile_updates,
+                            "delivered"
+                        );
                         break;
                     }
                     Err(Failure::Retry(reason, retry_after)) => {
@@ -289,6 +352,9 @@ pub async fn run(
                         let delay = backoff.max(retry_after.unwrap_or_default());
                         tracing::warn!(
                             offset,
+                            sink = sink_name,
+                            source = %record.source,
+                            producer,
                             attempts,
                             reason,
                             ?delay,
@@ -298,7 +364,7 @@ pub async fn run(
                         backoff = (backoff * 2).min(Duration::from_secs(30));
                     }
                     Err(Failure::Stop(error)) => {
-                        return Err(error.context(format!("delivery stopped at offset {offset}")));
+                        return Err(error.context(format!("delivery stopped at offset {offset} (sink={sink_name}, source={}, producer={producer})", record.source)));
                     }
                 }
             }
@@ -314,4 +380,19 @@ pub fn text<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+}
+
+#[test]
+fn record_producer_supports_existing_envelopes() {
+    for (field, expected) in [
+        ("", "unknown"),
+        (r#","producer":"backend""#, "backend"),
+        (r#","producer":"https://example.test/secret""#, "unknown"),
+    ] {
+        let record: Record = serde_json::from_str(&format!(
+            r#"{{"version":1,"source":"app","events":[]{field}}}"#
+        ))
+        .unwrap();
+        assert_eq!(record.producer(), expected);
+    }
 }

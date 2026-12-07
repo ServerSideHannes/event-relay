@@ -6,7 +6,7 @@ use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{DeliveryResult, Event, Failure, accepted, endpoint, http, text};
+use super::{DeliveryCounts, DeliveryResult, Event, Failure, accepted, endpoint, http, text};
 
 pub struct Mixpanel {
     url: Url,
@@ -86,24 +86,26 @@ impl Mixpanel {
         )
     }
 
-    pub async fn deliver(&self, events: &[Event]) -> DeliveryResult<()> {
+    pub(crate) async fn deliver(&self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
         let mut batch = Vec::new();
+        let mut counts = DeliveryCounts::default();
         for event in events {
             if self.filter_bots && is_bot(event) {
+                counts.bot_filtered += 1;
                 continue;
             }
             match text(event, "type") {
                 Some("track" | "page") => batch.push(self.track_event(event)?),
                 Some("identify") => {
-                    self.import(&batch).await?;
+                    counts.written += self.import(&batch).await?;
                     batch.clear();
-                    self.identify(event).await?;
+                    counts.profile_updates += usize::from(self.identify(event).await?);
                     if self.send_identify_events {
                         batch.push(self.track_event(event)?);
                     }
                 }
                 Some("group") => {
-                    self.import(&batch).await?;
+                    counts.written += self.import(&batch).await?;
                     batch.clear();
                     let group =
                         text(event, "groupId").context("Mixpanel group is missing groupId")?;
@@ -114,11 +116,13 @@ impl Mixpanel {
                         "$set": profile_traits(event),
                     }]);
                     self.update("groups", body).await?;
+                    counts.profile_updates += 1;
                 }
                 _ => return Err(anyhow::anyhow!("unsupported Mixpanel event type").into()),
             }
         }
-        self.import(&batch).await
+        counts.written += self.import(&batch).await?;
+        Ok(counts)
     }
 
     fn track_event(&self, event: &Event) -> Result<Value> {
@@ -193,9 +197,9 @@ impl Mixpanel {
         Ok(json!({ "event": name, "properties": props }))
     }
 
-    async fn identify(&self, event: &Event) -> DeliveryResult<()> {
+    async fn identify(&self, event: &Event) -> DeliveryResult<bool> {
         let Some(actor) = text(event, "userId") else {
-            return Ok(());
+            return Ok(false);
         };
         let context = event.get("context").unwrap_or(&Value::Null);
         let profile = |operation: &str, value: Value| {
@@ -224,7 +228,8 @@ impl Mixpanel {
                 json!({ (self.group_key.clone()): [group] }),
             ));
         }
-        self.update("engage", json!(items)).await
+        self.update("engage", json!(items)).await?;
+        Ok(true)
     }
 
     fn group<'a>(&self, event: &'a Event) -> Option<&'a str> {
@@ -241,9 +246,9 @@ impl Mixpanel {
             .or_else(|| text(event, "groupId"))
     }
 
-    async fn import(&self, batch: &[Value]) -> DeliveryResult<()> {
+    async fn import(&self, batch: &[Value]) -> DeliveryResult<usize> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let url = self.url.join("/import").context("invalid import URL")?;
         let response = json_reply(
@@ -264,7 +269,7 @@ impl Mixpanel {
         {
             return Err(anyhow::anyhow!("Mixpanel did not confirm every imported event").into());
         }
-        Ok(())
+        Ok(batch.len())
     }
 
     async fn update(&self, route: &str, batch: Value) -> DeliveryResult<()> {
