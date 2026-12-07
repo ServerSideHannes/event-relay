@@ -195,6 +195,57 @@ const SCHEMA: &str = r#"
 "#;
 
 #[tokio::test]
+async fn mixpanel_filters_bots_and_emits_replayable_identify_events() -> Result<()> {
+    let state = Arc::new(Mock {
+        clickhouse: String::new(),
+        lost_insert_response: AtomicBool::new(false),
+        rejected_insert: AtomicU16::new(0),
+        mixpanel_mode: AtomicU8::new(2),
+        requests: Mutex::new(Vec::new()),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let sink = Mixpanel::new(
+        &format!("http://{}", listener.local_addr()?),
+        "local-identify".into(),
+        "local-token".into(),
+        ("api".into(), "test".into()),
+        "organizationId".into(),
+    )?
+    .with_options(true, true);
+    let server = Router::new()
+        .route("/{route}", post(mixpanel))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let events = [
+        json!({"type":"track","context":{"userAgent":"Mozilla HEADLESS browser"}}),
+        json!({"type":"identify","userId":"fixture-user","anonymousId":"fixture-device",
+               "messageId":"fixture-identify","timestamp":"2026-01-02T03:04:05Z",
+               "receivedAt":"2026-01-02T03:04:06Z"}),
+    ]
+    .map(|event| event.as_object().unwrap().clone());
+    for _ in 0..2 {
+        sink.deliver(&events)
+            .await
+            .expect("filtered events must not block delivery");
+    }
+    server.abort();
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].0, "engage");
+    let (route, payload) = &requests[1];
+    assert_eq!(route, "import");
+    assert_eq!(payload[0]["event"], "Identify");
+    assert_eq!(payload[0]["properties"]["distinct_id"], "fixture-user");
+    assert_eq!(payload[0]["properties"]["$device_id"], "fixture-device");
+    assert_eq!(
+        payload[0]["properties"]["$insert_id"],
+        format!("{:x}", md5::compute("fixture-identify_Identify"))
+    );
+    assert_eq!(requests[0..2], requests[2..4]);
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires isolated ClickHouse"]
 async fn json_payload_accepts_open_ended_events() -> Result<()> {
     let ch = env::var("TEST_CLICKHOUSE_URL")?;

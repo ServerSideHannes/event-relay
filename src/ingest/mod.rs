@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderValue, Method, header},
     routing::{get, post},
 };
+use ipnet::IpNet;
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::Semaphore};
 use tower_http::{cors::CorsLayer, decompression::RequestDecompressionLayer};
@@ -38,7 +39,19 @@ pub(super) async fn serve() -> Result<()> {
         env::var("ANALYTICS_KAFKA_BOOTSTRAP_SERVERS")?,
         env::var("ANALYTICS_KAFKA_TOPIC")?,
     )?;
-    let router = app(stream, sources, script.into(), origins);
+    let trusted_proxies = env::var("ANALYTICS_TRUSTED_PROXIES")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::parse::<IpNet>)
+        .collect::<Result<Vec<_>, _>>()
+        .context("invalid trusted proxy CIDR")?;
+    anyhow::ensure!(
+        trusted_proxies
+            .iter()
+            .all(|network| network.prefix_len() != 0),
+        "trusting every proxy is not allowed"
+    );
+    let router = app(stream, sources, script.into(), origins, trusted_proxies);
     let bind = env::var("ANALYTICS_BIND").unwrap_or_else(|_| "127.0.0.1:3049".into());
     let listener = TcpListener::bind(bind).await?;
     eprintln!("analytics ingest listening on {}", listener.local_addr()?);
@@ -56,6 +69,7 @@ pub(super) fn app(
     sources: Vec<Source>,
     script: axum::body::Bytes,
     origins: Vec<HeaderValue>,
+    trusted_proxies: Vec<IpNet>,
 ) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(origins)
@@ -83,6 +97,7 @@ pub(super) fn app(
             script,
             stream,
             slots: Semaphore::new(32),
+            trusted_proxies,
         }))
 }
 
