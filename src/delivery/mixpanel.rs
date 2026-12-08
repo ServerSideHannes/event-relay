@@ -20,7 +20,7 @@ pub struct Mixpanel {
 }
 
 impl Mixpanel {
-    pub fn from_env() -> Result<Self> {
+    pub fn from_env(url: &str) -> Result<Self> {
         let read_flag = |name| match env::var(name) {
             Ok(value) => value
                 .parse::<bool>()
@@ -31,7 +31,7 @@ impl Mixpanel {
         let filter_bots = read_flag("ANALYTICS_MIXPANEL_FILTER_BOTS")?;
         let send_identify_events = read_flag("ANALYTICS_MIXPANEL_SEND_IDENTIFY_EVENTS")?;
         Self::new(
-            &env::var("ANALYTICS_SINK_URL")?,
+            url,
             env::var("ANALYTICS_MIXPANEL_PROJECT_ID")?,
             env::var("ANALYTICS_MIXPANEL_TOKEN")?,
             (

@@ -46,7 +46,7 @@ struct Column {
 }
 
 impl ClickHouse {
-    pub fn from_env() -> Result<Self> {
+    pub fn from_env(url: &str) -> Result<Self> {
         let preserve_unmapped = match env::var("ANALYTICS_CLICKHOUSE_PRESERVE_UNMAPPED") {
             Ok(value) => value
                 .parse()
@@ -55,7 +55,7 @@ impl ClickHouse {
             Err(error) => return Err(error.into()),
         };
         let mut sink = Self::new(
-            &env::var("ANALYTICS_SINK_URL")?,
+            url,
             env::var("ANALYTICS_CLICKHOUSE_DATABASE")?,
             env::var("ANALYTICS_CLICKHOUSE_TABLE")?,
             env::var("ANALYTICS_CLICKHOUSE_USER")

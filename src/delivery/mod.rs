@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use tokio::time::sleep;
+use tokio::{task::JoinSet, time::sleep};
 
 use self::{clickhouse::ClickHouse, mixpanel::Mixpanel};
 use crate::{
@@ -163,24 +163,73 @@ fn clickhouse_exception_code(response: &Response) -> Option<u32> {
         .ok()
 }
 
-pub async fn from_env(kind: &str) -> Result<()> {
-    let source_list = env::var("ANALYTICS_DELIVERY_SOURCES")?;
-    let sources = source_list.split_whitespace().map(str::to_owned).collect();
-    let sink = match kind {
-        "clickhouse" => Sink::ClickHouse(ClickHouse::from_env()?.with_string_column_prefixes(
-            &env::var("ANALYTICS_CLICKHOUSE_STRING_COLUMN_PREFIXES").unwrap_or_default(),
-        )?),
-        "clickhouse-json" => Sink::ClickHouse(ClickHouse::from_env()?.with_json_payload()),
-        "mixpanel" => Sink::Mixpanel(Mixpanel::from_env()?),
-        _ => bail!("expected deliver clickhouse-json, clickhouse, or mixpanel"),
-    };
-    run(
-        Path::new(&env::var("ANALYTICS_WAL_DIR")?),
-        kind,
+/// Looks up `ANALYTICS_<KIND>_<name>` (for example `ANALYTICS_MIXPANEL_SINK_URL`), falling back to the
+/// unscoped `ANALYTICS_<name>` that single-sink deployments use.
+fn setting(kind: &str, name: &str, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let scope = kind.to_uppercase().replace('-', "_");
+    var(&format!("ANALYTICS_{scope}_{name}")).or_else(|| var(&format!("ANALYTICS_{name}")))
+}
+
+pub struct Worker {
+    pub name: String,
+    pub sources: BTreeSet<String>,
+    pub sink: Sink,
+}
+
+pub async fn from_env(kinds: &[String]) -> Result<()> {
+    ensure!(
+        kinds.iter().collect::<BTreeSet<_>>().len() == kinds.len(),
+        "a sink may be listed only once"
+    );
+    let mut workers = Vec::new();
+    for kind in kinds {
+        let get = |name: &str| setting(kind, name, |key| env::var(key).ok());
+        let require = |name: &str| {
+            get(name)
+                .with_context(|| format!("ANALYTICS_{name} (or its {kind} scoped form) is not set"))
+        };
+        let url = require("SINK_URL")?;
+        let sources = require("DELIVERY_SOURCES")?
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let sink = match kind.as_str() {
+            "clickhouse" => {
+                Sink::ClickHouse(ClickHouse::from_env(&url)?.with_string_column_prefixes(
+                    &env::var("ANALYTICS_CLICKHOUSE_STRING_COLUMN_PREFIXES").unwrap_or_default(),
+                )?)
+            }
+            "clickhouse-json" => Sink::ClickHouse(ClickHouse::from_env(&url)?.with_json_payload()),
+            "mixpanel" => Sink::Mixpanel(Mixpanel::from_env(&url)?),
+            _ => bail!("expected deliver clickhouse-json, clickhouse, or mixpanel"),
+        };
+        workers.push(Worker {
+            name: kind.clone(),
+            sources,
+            sink,
+        });
+    }
+    run_all(Path::new(&env::var("ANALYTICS_WAL_DIR")?), workers).await
+}
+
+/// Runs each sink as its own task with its own cursor and retry loop, so one sink's outage never
+/// holds back another. The first fatal error ends the process (dropping the set aborts the
+/// other tasks); their durable and live cursor files make the restart resume where they were.
+pub async fn run_all(dir: &Path, workers: Vec<Worker>) -> Result<()> {
+    let mut tasks = JoinSet::new();
+    for Worker {
+        name,
         sources,
         sink,
-    )
-    .await
+    } in workers
+    {
+        let dir = dir.to_owned();
+        tasks.spawn(async move { run(&dir, &name, sources, sink).await });
+    }
+    while let Some(done) = tasks.join_next().await {
+        done??;
+    }
+    Ok(())
 }
 
 async fn terminated() {
@@ -469,4 +518,22 @@ mod cursor_tests {
             "one owner per cursor"
         );
     }
+}
+
+#[test]
+fn settings_prefer_the_scoped_name_and_fall_back_to_the_legacy_one() {
+    let vars: std::collections::HashMap<_, _> = [
+        ("ANALYTICS_SINK_URL", "legacy"),
+        ("ANALYTICS_MIXPANEL_SINK_URL", "scoped"),
+        ("ANALYTICS_CLICKHOUSE_JSON_DELIVERY_SOURCES", "json"),
+    ]
+    .into();
+    let get = |kind, name| setting(kind, name, |key| vars.get(key).map(|v| (*v).to_owned()));
+    assert_eq!(get("mixpanel", "SINK_URL").as_deref(), Some("scoped"));
+    assert_eq!(get("clickhouse", "SINK_URL").as_deref(), Some("legacy"));
+    assert_eq!(
+        get("clickhouse-json", "DELIVERY_SOURCES").as_deref(),
+        Some("json")
+    );
+    assert_eq!(get("mixpanel", "DELIVERY_SOURCES"), None);
 }

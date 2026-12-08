@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use crate::{
-    delivery::{self, Event, Sink, clickhouse::ClickHouse, mixpanel::Mixpanel},
+    delivery::{self, Event, Sink, Worker, clickhouse::ClickHouse, mixpanel::Mixpanel},
     wal::{Position, Reader, Wal},
 };
 
@@ -320,6 +320,95 @@ async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Resul
     delivered.sort();
     delivered.dedup();
     assert_eq!(delivered.len(), 7, "all seven events are distinct");
+    Ok(())
+}
+
+/// One process runs two sinks: while one is down the other keeps delivering, and once it recovers
+/// it catches up from its own cursor without the healthy sink seeing any duplicate.
+#[tokio::test]
+async fn one_sink_outage_does_not_stall_the_other() -> Result<()> {
+    let serve = |mode: u8| async move {
+        let state = Arc::new(Mock {
+            clickhouse: String::new(),
+            lost_insert_response: AtomicBool::new(false),
+            rejected_insert: AtomicU16::new(0),
+            mixpanel_mode: AtomicU8::new(mode),
+            requests: Mutex::new(Vec::new()),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app = Router::new()
+            .route("/{route}", post(mixpanel))
+            .with_state(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Ok::<_, anyhow::Error>((state, url, server))
+    };
+    let (down, down_url, down_server) = serve(0).await?;
+    let (up, up_url, up_server) = serve(2).await?;
+    let sink = |url: &str| {
+        Ok::<_, anyhow::Error>(Sink::Mixpanel(Mixpanel::new(
+            url,
+            "local-two-sinks".into(),
+            "local-token".into(),
+            ("api".into(), "test".into()),
+            "organizationId".into(),
+        )?))
+    };
+    let worker = |name: &str, url: &str| {
+        Ok::<_, anyhow::Error>(Worker {
+            name: name.into(),
+            sources: ["app".into()].into(),
+            sink: sink(url)?,
+        })
+    };
+    let dir = crate::wal::scratch("two-sinks");
+    let log = Wal::open(&dir, u64::MAX, vec!["down".into(), "up".into()], true)?;
+    for id in ["t1", "t2", "t3", "t4", "t5"] {
+        let event = json!({"type":"track","event":"[test]two","userId":"u","messageId":id});
+        append(&log, "app", vec![event]).await?;
+    }
+    let all = tokio::spawn({
+        let dir = dir.clone();
+        let workers = vec![worker("down", &down_url)?, worker("up", &up_url)?];
+        async move { delivery::run_all(&dir, workers).await }
+    });
+
+    wait(&dir, "up", 5).await?;
+    assert_eq!(
+        next(&dir, "down"),
+        Some(0),
+        "the failing sink holds only its own cursor"
+    );
+    assert!(
+        !all.is_finished(),
+        "retryable failures never end the process"
+    );
+
+    down.mixpanel_mode.store(2, Ordering::SeqCst);
+    wait(&dir, "down", 5).await?;
+    all.abort();
+    down_server.abort();
+    up_server.abort();
+
+    let imported = |state: &Mock| {
+        state
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(route, _)| route == "import")
+            .flat_map(|(_, body)| body.as_array().unwrap().clone())
+            .count()
+    };
+    assert_eq!(
+        imported(&up),
+        5,
+        "the healthy sink received each event exactly once"
+    );
+    assert!(
+        imported(&down) >= 5,
+        "the recovered sink received every event"
+    );
     Ok(())
 }
 

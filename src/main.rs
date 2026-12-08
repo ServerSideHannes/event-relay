@@ -26,9 +26,11 @@ fn init_logging() {
 async fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
-        [cmd, kind] if cmd == "deliver" => delivery::from_env(kind).await,
+        [cmd, kinds @ ..] if cmd == "deliver" && !kinds.is_empty() => {
+            delivery::from_env(kinds).await
+        }
         [] => ingest::serve().await,
-        _ => anyhow::bail!("usage: event-relay [deliver clickhouse-json|clickhouse|mixpanel]"),
+        _ => anyhow::bail!("usage: event-relay [deliver <clickhouse-json|clickhouse|mixpanel>...]"),
     }
 }
 

@@ -119,28 +119,30 @@ spec:
           volumeMounts:
             - name: wal
               mountPath: {{ $walDir }}
-        {{- range $sink, $secret := .Values.workers }}
-        - name: {{ $sink }}
-          image: {{ $.Values.image | quote }}
+        {{- if .Values.workers }}
+        - name: delivery
+          image: {{ .Values.image | quote }}
           securityContext:
             {{- toYaml $containerSecurity | nindent 12 }}
           resources:
-            {{- toYaml $.Values.resources | nindent 12 }}
+            {{- toYaml .Values.resources | nindent 12 }}
           envFrom:
+            {{- range $sink, $secret := .Values.workers }}
             {{- with get $.Values.workerConfigMaps $sink }}
             - configMapRef:
                 name: {{ . | quote }}
             {{- end }}
             - secretRef:
                 name: {{ required (printf "%s needs a configuration Secret name" $sink) $secret | quote }}
+            {{- end }}
           env:
             - name: ANALYTICS_WAL_DIR
               value: {{ $walDir | quote }}
-            {{- with $.Values.logLevel }}
+            {{- with .Values.logLevel }}
             - name: RUST_LOG
               value: {{ . | quote }}
             {{- end }}
-          args: [deliver, {{ $sink | quote }}]
+          args: [deliver{{ range $sink, $_ := .Values.workers }}, {{ $sink | quote }}{{ end }}]
           volumeMounts:
             - name: wal
               mountPath: {{ $walDir }}
