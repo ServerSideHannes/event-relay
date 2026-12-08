@@ -37,6 +37,9 @@
         },
         "corsOrigins": {
           "type": "string"
+        },
+        "trustedProxies": {
+          "type": "string"
         }
       }
     },

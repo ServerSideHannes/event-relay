@@ -53,6 +53,8 @@ To enable a sink, create a Secret with its settings and `ANALYTICS_DELIVERY_SOUR
 
 Set `ingress.host` to publish the browser endpoints (`/p.js` and `/api/s/*`) through a Traefik `IngressRoute` on `ingress.entryPoints` (default `websecure`), with TLS from `ingress.tlsSecret`. Server batches (`/v1/batch`) stay internal. List the accepted browser keys in `ingress.writeKeys` by key ID, the part before `:`, to reject other keys at the edge; add `origin` to a key to also require that `Origin` header. With no keys listed, every POST is forwarded and ingest checks the key.
 
+Set `ingest.trustedProxies` to pass `ANALYTICS_TRUSTED_PROXIES` (see Ingest): behind Traefik, list the pod CIDR Traefik runs in plus every proxy in front of it, or every event gets Traefik's address.
+
 Set `logLevel` (for example `event_relay=debug,warn`) to pass `RUST_LOG` to every container; unset, the image logs at `info`.
 
 To publish a chart release, bump its `version` in `charts/event-relay/Chart.yaml` and merge to `main`. Published versions are not overwritten.

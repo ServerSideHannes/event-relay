@@ -51,6 +51,7 @@ check "worker secrets are mounted" "2" "$(count 'name: "(ch|mp)-secret"' <<<"$ou
 
 check "volumes survive uninstall and scale-down" "2" "$(count 'when(Deleted|Scaled): Retain' <<<"$out")"
 
+check "trusted proxies reach ingest" "1" "$(count 'value: "10.42.0.0/16"' <<<"$(render --set-string ingest.trustedProxies=10.42.0.0/16)")"
 check "RUST_LOG unset by default" "0" "$(count 'RUST_LOG' <<<"$out")"
 logged=$(render "${workers[@]}" --set-string 'logLevel=event_relay=debug\,warn')
 check "RUST_LOG reaches ingest and both sinks" "3" "$(count 'value: "event_relay=debug,warn"' <<<"$logged")"

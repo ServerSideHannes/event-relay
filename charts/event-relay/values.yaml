@@ -12,6 +12,7 @@ wal:
 ingest:
   configSecret: event-relay-ingest
   corsOrigins: ""
+  trustedProxies: ""
 
 workers: {}
 workerConfigMaps: {}
