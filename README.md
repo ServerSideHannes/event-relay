@@ -47,7 +47,9 @@ The chart defaults to `analytics.events`; change it with `kafka.topic`. For brow
 
 To enable a worker, create a Secret with the sink settings and `ANALYTICS_DELIVERY_SOURCES` (see below). For example, use `--set-string workers.clickhouse-json=event-relay-clickhouse` on the Helm command. The chart supports `clickhouse-json`, `clickhouse`, and `mixpanel`. Create the destination table before enabling ClickHouse. All enabled workers run as separate containers in one `<release>-delivery` Deployment with `delivery.replicas` replicas (default 2) and a PodDisruptionBudget. Replicas elect an active deliverer per sink through a Kafka consumer group named `<release>-<worker>`, so a failed pod is replaced by a standby within about 10 seconds. The topic has one partition, so replicas add failover, not throughput. Offsets are stored in Kafka, not on disk. When upgrading from chart 0.3, set each new group's offset to the old `cursor.json` `next` value before rolling out, for example `kafka-consumer-groups.sh --group <release>-<worker> --topic <topic>:0 --reset-offsets --to-offset <next> --execute`; otherwise delivery restarts at the beginning of the topic.
 
-The chart only references existing Kubernetes Secrets. If you use External Secrets Operator, manage your ExternalSecret separately and pass the name of the resulting Secret to the chart. Set `workerInitContainers.<mode>` to a list of Kubernetes init containers if a worker needs a startup task.
+Non-secret settings can live in a ConfigMap instead: set `ingest.configMap` or `workerConfigMaps.<worker>` to its name. It is loaded before the Secret, so a key in the Secret overrides the same key in the ConfigMap. Keep credentials in the Secret.
+
+The chart only references existing Kubernetes Secrets and ConfigMaps. If you use External Secrets Operator, manage your ExternalSecret separately and pass the name of the resulting Secret to the chart. Set `workerInitContainers.<mode>` to a list of Kubernetes init containers if a worker needs a startup task.
 
 Set `logLevel` (for example `event_relay=debug,warn`) to pass `RUST_LOG` to every deployment; it is unset by default, so the image logs at `info`.
 

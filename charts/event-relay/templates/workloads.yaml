@@ -5,6 +5,11 @@
 {{- fail (printf "unsupported worker: %s" $sink) }}
 {{- end }}
 {{- end }}
+{{- range $sink, $_ := .Values.workerConfigMaps }}
+{{- if not (hasKey $.Values.workers $sink) }}
+{{- fail (printf "workerConfigMaps.%s has no matching worker" $sink) }}
+{{- end }}
+{{- end }}
 {{- $podSecurity := dict "runAsNonRoot" true "runAsUser" 65532 "runAsGroup" 65532 "seccompProfile" (dict "type" "RuntimeDefault") }}
 {{- $containerSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
 ---
@@ -39,6 +44,10 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           envFrom:
+            {{- with .Values.ingest.configMap }}
+            - configMapRef:
+                name: {{ . | quote }}
+            {{- end }}
             - secretRef:
                 name: {{ required "ingest needs a configuration Secret name" .Values.ingest.configSecret | quote }}
           env:
@@ -115,6 +124,10 @@ spec:
           resources:
             {{- toYaml $.Values.resources | nindent 12 }}
           envFrom:
+            {{- with get $.Values.workerConfigMaps $sink }}
+            - configMapRef:
+                name: {{ . | quote }}
+            {{- end }}
             - secretRef:
                 name: {{ required (printf "%s needs a configuration Secret name" $sink) $secret | quote }}
           env:
