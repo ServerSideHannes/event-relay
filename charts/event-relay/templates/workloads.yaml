@@ -17,19 +17,17 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-ingest
+  labels:
+    {{- include "event-relay.labels" (dict "root" $ "component" "ingest") | nindent 4 }}
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: event-relay
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: ingest
+      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: event-relay
-        app.kubernetes.io/instance: {{ .Release.Name }}
-        app.kubernetes.io/component: ingest
+        {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
       nodeSelector:
@@ -79,19 +77,17 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-delivery
+  labels:
+    {{- include "event-relay.labels" (dict "root" $ "component" "delivery") | nindent 4 }}
 spec:
   replicas: {{ .Values.delivery.replicas }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: event-relay
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: delivery
+      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: event-relay
-        app.kubernetes.io/instance: {{ .Release.Name }}
-        app.kubernetes.io/component: delivery
+        {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
       nodeSelector:
@@ -104,9 +100,7 @@ spec:
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
-              app.kubernetes.io/name: event-relay
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: delivery
+              {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 14 }}
       {{- $init := list }}
       {{- range $sink, $_ := .Values.workers }}
       {{- $init = concat $init (get $.Values.workerInitContainers $sink | default list) }}
@@ -149,12 +143,12 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: {{ .Release.Name }}-delivery
+  labels:
+    {{- include "event-relay.labels" (dict "root" $ "component" "delivery") | nindent 4 }}
 spec:
   minAvailable: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: event-relay
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: delivery
+      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 6 }}
 {{- end }}
 {{- end }}
