@@ -18,8 +18,8 @@ use super::{
 
 pub struct ClickHouse {
     url: Url,
-    database: String,
-    table: String,
+    pub(crate) database: String,
+    pub(crate) table: String,
     client: Client,
     auth: Option<(String, String)>,
     json_payload: bool,
@@ -116,6 +116,15 @@ impl ClickHouse {
         self
     }
 
+    pub fn identity(&self) -> String {
+        let kind = if self.json_payload {
+            "clickhouse-json"
+        } else {
+            "clickhouse"
+        };
+        format!("{kind}:{}:{}/{}", self.url, self.database, self.table)
+    }
+
     pub async fn deliver(&self, events: &[Event]) -> DeliveryResult<usize> {
         if events.is_empty() {
             return Ok(0);
@@ -162,7 +171,7 @@ impl ClickHouse {
         }
     }
 
-    fn request(&self) -> RequestBuilder {
+    pub(crate) fn request(&self) -> RequestBuilder {
         let request = self
             .client
             .post(self.url.clone())
@@ -430,7 +439,7 @@ fn column_identifier(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
-async fn body(request: RequestBuilder) -> DeliveryResult<Bytes> {
+pub(crate) async fn body(request: RequestBuilder) -> DeliveryResult<Bytes> {
     let response = accepted(request).await?;
     if response
         .headers()
@@ -448,7 +457,7 @@ async fn body(request: RequestBuilder) -> DeliveryResult<Bytes> {
         .map_err(|_| Failure::Retry("ClickHouse response lost", None))
 }
 
-async fn command(request: RequestBuilder) -> DeliveryResult<()> {
+pub(crate) async fn command(request: RequestBuilder) -> DeliveryResult<()> {
     if !body(request).await?.iter().all(u8::is_ascii_whitespace) {
         return Err(Failure::Retry("unexpected ClickHouse write response", None));
     }

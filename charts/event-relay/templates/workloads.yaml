@@ -1,64 +1,123 @@
-{{- $bootstrap := required "kafka.bootstrapServers is required" .Values.kafka.bootstrapServers }}
-{{- $topic := required "kafka.topic is required" .Values.kafka.topic }}
-{{- range $sink, $_ := .Values.workers }}
-{{- if not (has $sink (list "clickhouse-json" "clickhouse" "mixpanel")) }}
-{{- fail (printf "unsupported worker: %s" $sink) }}
-{{- end }}
-{{- end }}
+{{- $url := required "buffer.url is required" .Values.buffer.url }}
+{{- $database := required "buffer.database is required" .Values.buffer.database }}
+{{- $table := required "buffer.table is required" .Values.buffer.table }}
 {{- range $sink, $_ := .Values.workerConfigMaps }}
 {{- if not (hasKey $.Values.workers $sink) }}
 {{- fail (printf "workerConfigMaps.%s has no matching worker" $sink) }}
 {{- end }}
 {{- end }}
-{{- $podSecurity := dict "runAsNonRoot" true "runAsUser" 65532 "runAsGroup" 65532 "seccompProfile" (dict "type" "RuntimeDefault") }}
-{{- $containerSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
+{{- $notify := list }}
+{{- range $sink, $_ := .Values.workers }}
+{{- if not (has $sink (list "clickhouse-json" "clickhouse" "mixpanel")) }}
+{{- fail (printf "unsupported worker: %s" $sink) }}
+{{- end }}
+{{- $notify = append $notify (printf "http://%s-%s:3050" $.Release.Name $sink) }}
+{{- end }}
+{{- range $mode, $secret := merge (dict "ingest" .Values.ingest.configSecret) .Values.workers }}
+{{- $ingest := eq $mode "ingest" }}
+{{- $name := printf "%s-%s" $.Release.Name $mode }}
+{{- if not $ingest }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "event-relay.labels" (dict "root" $ "component" $mode) | nindent 4 }}
+  {{- with $.Values.cursor.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $.Values.cursor.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $.Values.cursor.size }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Release.Name }}-ingest
+  name: {{ $name }}
   labels:
-    {{- include "event-relay.labels" (dict "root" $ "component" "ingest") | nindent 4 }}
+    {{- include "event-relay.labels" (dict "root" $ "component" $mode) | nindent 4 }}
 spec:
   replicas: 1
+  {{- if not $ingest }}
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
-      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 6 }}
+      {{- include "event-relay.selectorLabels" (dict "root" $ "component" $mode) | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 8 }}
+        {{- include "event-relay.selectorLabels" (dict "root" $ "component" $mode) | nindent 8 }}
     spec:
       automountServiceAccountToken: false
       nodeSelector:
         kubernetes.io/arch: amd64
       securityContext:
-        {{- toYaml $podSecurity | nindent 8 }}
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+        {{- if not $ingest }}
+        fsGroup: 65532
+        {{- end }}
+      {{- if not $ingest }}
+      {{- with get $.Values.workerInitContainers $mode }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- end }}
       containers:
         - name: event-relay
-          image: {{ .Values.image | quote }}
+          image: {{ $.Values.image | quote }}
           securityContext:
-            {{- toYaml $containerSecurity | nindent 12 }}
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- toYaml $.Values.resources | nindent 12 }}
           envFrom:
-            {{- with .Values.ingest.configMap }}
+            {{- with (ternary $.Values.ingest.configMap (get $.Values.workerConfigMaps $mode) $ingest) }}
             - configMapRef:
                 name: {{ . | quote }}
             {{- end }}
             - secretRef:
-                name: {{ required "ingest needs a configuration Secret name" .Values.ingest.configSecret | quote }}
+                name: {{ required (printf "%s needs a configuration Secret name" $mode) $secret | quote }}
           env:
-            - name: ANALYTICS_KAFKA_BOOTSTRAP_SERVERS
-              value: {{ $bootstrap | quote }}
-            - name: ANALYTICS_KAFKA_TOPIC
-              value: {{ $topic | quote }}
-            {{- with .Values.logLevel }}
+            - name: ANALYTICS_BUFFER_URL
+              value: {{ $url | quote }}
+            - name: ANALYTICS_BUFFER_DATABASE
+              value: {{ $database | quote }}
+            - name: ANALYTICS_BUFFER_TABLE
+              value: {{ $table | quote }}
+            {{- with $.Values.logLevel }}
             - name: RUST_LOG
               value: {{ . | quote }}
             {{- end }}
+            {{- if $ingest }}
             - name: ANALYTICS_CORS_ORIGINS
-              value: {{ .Values.ingest.corsOrigins | quote }}
+              value: {{ $.Values.ingest.corsOrigins | quote }}
+            {{- with $notify }}
+            - name: ANALYTICS_NOTIFY_URLS
+              value: {{ join " " . | quote }}
+            {{- end }}
+            {{- else }}
+            - name: ANALYTICS_DELIVERY_CURSOR
+              value: /var/lib/event-relay/cursor.json
+            - name: ANALYTICS_NOTIFY_BIND
+              value: 0.0.0.0:3050
+            {{- end }}
+          {{- if $ingest }}
           ports:
             - name: http
               containerPort: 3049
@@ -71,84 +130,35 @@ spec:
             httpGet:
               path: /health
               port: http
-{{- if .Values.workers }}
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: {{ .Release.Name }}-delivery
-  labels:
-    {{- include "event-relay.labels" (dict "root" $ "component" "delivery") | nindent 4 }}
-spec:
-  replicas: {{ .Values.delivery.replicas }}
-  selector:
-    matchLabels:
-      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 6 }}
-  template:
-    metadata:
-      labels:
-        {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 8 }}
-    spec:
-      automountServiceAccountToken: false
-      nodeSelector:
-        kubernetes.io/arch: amd64
-      securityContext:
-        {{- toYaml $podSecurity | nindent 8 }}
-      topologySpreadConstraints:
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: ScheduleAnyway
-          labelSelector:
-            matchLabels:
-              {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 14 }}
-      {{- $init := list }}
-      {{- range $sink, $_ := .Values.workers }}
-      {{- $init = concat $init (get $.Values.workerInitContainers $sink | default list) }}
+          {{- else }}
+          ports:
+            - name: notify
+              containerPort: 3050
+          args: [deliver, {{ $mode | quote }}]
+          volumeMounts:
+            - name: cursor
+              mountPath: /var/lib/event-relay
+          {{- end }}
+      {{- if not $ingest }}
+      volumes:
+        - name: cursor
+          persistentVolumeClaim:
+            claimName: {{ $name }}
       {{- end }}
-      {{- with $init }}
-      initContainers:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      containers:
-        {{- range $sink, $secret := .Values.workers }}
-        - name: {{ $sink }}
-          image: {{ $.Values.image | quote }}
-          securityContext:
-            {{- toYaml $containerSecurity | nindent 12 }}
-          resources:
-            {{- toYaml $.Values.resources | nindent 12 }}
-          envFrom:
-            {{- with get $.Values.workerConfigMaps $sink }}
-            - configMapRef:
-                name: {{ . | quote }}
-            {{- end }}
-            - secretRef:
-                name: {{ required (printf "%s needs a configuration Secret name" $sink) $secret | quote }}
-          env:
-            - name: ANALYTICS_KAFKA_BOOTSTRAP_SERVERS
-              value: {{ $bootstrap | quote }}
-            - name: ANALYTICS_KAFKA_TOPIC
-              value: {{ $topic | quote }}
-            - name: ANALYTICS_DELIVERY_GROUP
-              value: {{ printf "%s-%s" $.Release.Name $sink | quote }}
-            {{- with $.Values.logLevel }}
-            - name: RUST_LOG
-              value: {{ . | quote }}
-            {{- end }}
-          args: [deliver, {{ $sink | quote }}]
-        {{- end }}
-{{- if gt (int .Values.delivery.replicas) 1 }}
+{{- if not $ingest }}
 ---
-apiVersion: policy/v1
-kind: PodDisruptionBudget
+apiVersion: v1
+kind: Service
 metadata:
-  name: {{ .Release.Name }}-delivery
+  name: {{ $name }}
   labels:
-    {{- include "event-relay.labels" (dict "root" $ "component" "delivery") | nindent 4 }}
+    {{- include "event-relay.labels" (dict "root" $ "component" $mode) | nindent 4 }}
 spec:
-  minAvailable: 1
   selector:
-    matchLabels:
-      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 6 }}
+    {{- include "event-relay.selectorLabels" (dict "root" $ "component" $mode) | nindent 4 }}
+  ports:
+    - name: notify
+      port: 3050
+      targetPort: notify
 {{- end }}
 {{- end }}

@@ -3,11 +3,6 @@ use std::{env, process::Command, time::Duration};
 use anyhow::{Context, Result, ensure};
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta};
-use rdkafka::{
-    ClientConfig, Message,
-    admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
-    client::DefaultClientContext,
-};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -16,8 +11,9 @@ use tokio::{
 };
 
 use crate::{
+    buffer::{Buffer, Key},
+    delivery::clickhouse::ClickHouse,
     ingest::{MAX_BODY_BYTES, SDK_SHA256, Source, app},
-    kafka::{self, Stream},
 };
 
 mod delivery;
@@ -28,40 +24,50 @@ const SOURCES: &str = r#"[
     {"id":"website", "key":"test-website:test-secret", "client":"browser", "producer":"marketing"}
 ]"#;
 
-async fn create_topic(bootstrap: &str, topic: &str) -> Result<()> {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
-        .create()?;
-    let info =
-        [NewTopic::new(topic, 1, TopicReplication::Fixed(1)).set("max.message.bytes", "2162688")];
-    let response = admin
-        .create_topics(
-            &info,
-            &AdminOptions::new().operation_timeout(Some(Duration::from_secs(10))),
-        )
-        .await?;
-    ensure!(
-        matches!(response.as_slice(), [Ok(_)]),
-        "local topic creation failed: {response:?}"
-    );
+pub(crate) const BUFFER_SCHEMA: &str = "ts DateTime64(6,'UTC') DEFAULT now64(6), id UUID, source LowCardinality(String), payload String";
+
+pub(crate) async fn create_buffer(url: &str, table: &str) -> Result<()> {
+    delivery::sql(
+        url,
+        &format!(
+            "CREATE TABLE default.{table} ({BUFFER_SCHEMA}) ENGINE = MergeTree ORDER BY (ts, id) SETTINGS enable_block_number_column = 1, add_minmax_index_for_block_number_column = 1"
+        ),
+    )
+    .await?;
     Ok(())
 }
 
-async fn replay(bootstrap: &str, topic: &str, count: usize) -> Result<Vec<Value>> {
-    let consumer = kafka::reader(
-        bootstrap,
-        topic,
-        &format!("replay-{}", uuid::Uuid::new_v4()),
-    )?;
-    let mut result = Vec::new();
-    for offset in 0..count {
-        let delivery = timeout(Duration::from_secs(8), consumer.recv()).await??;
-        assert_eq!(delivery.offset(), offset as i64);
-        result.push(serde_json::from_slice(
-            delivery.payload().context("missing local Kafka payload")?,
-        )?);
+pub(crate) fn buffer(url: &str, table: &str) -> Result<Buffer> {
+    Buffer::new(ClickHouse::new(
+        url,
+        "default".into(),
+        table.into(),
+        Some(("analytics-test".into(), "analytics-test".into())),
+    )?)
+}
+
+async fn replay(buffer: &Buffer, count: usize) -> Result<Vec<Value>> {
+    let sources = ["app".to_owned(), "website".to_owned()].into();
+    let mut rows = Vec::new();
+    for _ in 0..80 {
+        rows = buffer
+            .read(&Key::start(), &sources, 100)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        if rows.len() >= count {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
     }
-    Ok(result)
+    ensure!(
+        rows.len() >= count,
+        "expected {count} buffered records, found {}",
+        rows.len()
+    );
+    rows.truncate(count);
+    rows.iter()
+        .map(|row| serde_json::from_str(&row.payload).context("invalid buffered record"))
+        .collect()
 }
 
 fn docker(args: &[&str]) -> Result<()> {
@@ -71,17 +77,19 @@ fn docker(args: &[&str]) -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires an isolated Kafka Docker container"]
-async fn broker_contract() -> Result<()> {
-    let url = env::var("TEST_KAFKA_BOOTSTRAP_SERVERS")?;
-    let container = env::var("TEST_KAFKA_CONTAINER")?;
+#[ignore = "requires an isolated ClickHouse Docker container"]
+async fn buffer_contract() -> Result<()> {
+    let url = env::var("TEST_CLICKHOUSE_URL")?;
+    let container = env::var("TEST_CLICKHOUSE_CONTAINER")?;
     let name = format!("event-relay-test-{}", uuid::Uuid::new_v4());
-    let transport = Stream::new(url.clone(), name.clone())?;
+    let name = name.replace('-', "_");
+    let transport = buffer(&url, &name)?;
     assert!(
         !transport.ready().await,
-        "an absent topic must not report ready"
+        "an absent table must not report ready"
     );
-    create_topic(&url, &name).await?;
+    create_buffer(&url, &name).await?;
+    let reader = buffer(&url, &name)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let script = if let Some(path) = env::var_os("TEST_SDK_FILE") {
@@ -233,7 +241,7 @@ async fn broker_contract() -> Result<()> {
             .await?;
         assert_eq!(resp, json!({"ok":true}));
     }
-    let before = replay(&url, &name, 5).await?;
+    let before = replay(&reader, 5).await?;
     assert_eq!(
         before[0]["events"][0]["context"],
         json!({
@@ -266,7 +274,7 @@ async fn broker_contract() -> Result<()> {
     assert!(before[4]["events"][0].get("writeKey").is_none());
     assert!(before[4]["events"][0].get("requestIp").is_none());
     assert!(before[4]["events"][0]["context"].get("headers").is_none());
-    assert_eq!(replay(&url, &name, 5).await?, before);
+    assert_eq!(replay(&reader, 5).await?, before);
 
     docker(&["pause", &container])?;
     let outage = send(
@@ -286,8 +294,8 @@ async fn broker_contract() -> Result<()> {
         }
     })
     .await
-    .context("broker did not reconnect")?;
-    let after = replay(&url, &name, 5).await?;
+    .context("ClickHouse did not reconnect")?;
+    let after = replay(&reader, 5).await?;
     assert_eq!(after, before);
     send(
         "track",
@@ -297,14 +305,14 @@ async fn broker_contract() -> Result<()> {
     .send()
     .await?
     .error_for_status()?;
-    let replayed = replay(&url, &name, 6).await?;
+    let replayed = replay(&reader, 6).await?;
     let tail = replayed.last().unwrap()["events"][0]["messageId"]
         .as_str()
         .unwrap();
-    // A timed-out publish can still land after the broker unpauses.
+    // A timed-out insert can still land after ClickHouse unpauses.
     assert!(matches!(tail, "outage" | "after"));
     let replayed = if tail == "outage" {
-        replay(&url, &name, 7).await?
+        replay(&reader, 7).await?
     } else {
         replayed
     };
@@ -327,4 +335,134 @@ fn rejects_empty_or_ambiguous_source_settings() {
         .is_err()
     );
     assert_eq!(Source::load(SOURCES).unwrap().len(), 3);
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated ClickHouse"]
+async fn late_insert_is_delivered_after_newer_rows() -> Result<()> {
+    let url = env::var("TEST_CLICKHOUSE_URL")?;
+    let table = format!("late_{}", uuid::Uuid::new_v4().simple());
+    create_buffer(&url, &table).await?;
+    let buffer = buffer(&url, &table)?;
+    buffer.verify().await?;
+    let record = |name: &str| {
+        format!(r#"{{"version":1,"source":"app","events":[{{"messageId":"{name}"}}]}}"#)
+    };
+    let slow = {
+        let (url, record) = (url.clone(), record("slow"));
+        let sql = format!(
+            "INSERT INTO default.{table} (ts, id, source, payload) SELECT now64(6), generateUUIDv4(), 'app', '{record}' FROM numbers(1) WHERE sleep(2) = 0"
+        );
+        tokio::spawn(async move { delivery::sql(&url, &sql).await })
+    };
+    sleep(Duration::from_millis(500)).await;
+    buffer.publish("app", &record("fast")).await?;
+    let sources = ["app".to_owned()].into();
+    let first = buffer
+        .read(&Key::start(), &sources, 10)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert_eq!(first.len(), 1, "only the fast insert has committed");
+    slow.await??;
+    let rest = buffer
+        .read(&first[0], &sources, 10)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert_eq!(rest.len(), 1, "the late insert must follow the cursor");
+    let oldest = delivery::sql(
+        &url,
+        &format!("SELECT toString(id) FROM default.{table} ORDER BY ts LIMIT 1"),
+    )
+    .await?;
+    assert_eq!(rest[0].id, oldest, "the late row started first");
+    assert_ne!(first[0].id, oldest);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated ClickHouse"]
+async fn notification_wakes_the_worker_and_polling_is_the_fallback() -> Result<()> {
+    use crate::delivery::{Sink, Wake, clickhouse::ClickHouse as Sink_};
+    let url = env::var("TEST_CLICKHOUSE_URL")?;
+    let id = uuid::Uuid::new_v4().simple();
+    let (table, out) = (format!("notify_{id}"), format!("notify_out_{id}"));
+    create_buffer(&url, &table).await?;
+    delivery::sql(
+        &url,
+        &format!("CREATE TABLE default.{out} (payload String) ENGINE = MergeTree ORDER BY tuple()"),
+    )
+    .await?;
+    let scratch = env::temp_dir().join(format!("event-relay-{table}"));
+    std::fs::create_dir(&scratch)?;
+    let sink = |url: &str| -> Result<Sink> {
+        Ok(Sink::ClickHouse(
+            Sink_::new(
+                url,
+                "default".into(),
+                out.clone(),
+                Some(("analytics-test".into(), "analytics-test".into())),
+            )?
+            .with_json_payload(),
+        ))
+    };
+    let delivered = || async {
+        delivery::sql(&url, &format!("SELECT count() FROM default.{out}"))
+            .await
+            .map(|n| n.parse::<u32>().unwrap_or(0))
+    };
+    let event = r#"{"version":1,"source":"app","events":[{"messageId":"m","type":"track"}]}"#;
+
+    // The fallback timer is 30 s, so only a notification can explain a fast delivery.
+    let (wake, addr) = {
+        let (mut wake, addr) = Wake::listen("127.0.0.1:0").await?;
+        wake.set_poll(Duration::from_secs(30));
+        (wake, addr)
+    };
+    let writer = buffer(&url, &table)?.notify([format!("http://{addr}").as_str()])?;
+    let worker = tokio::spawn(crate::delivery::run(
+        buffer(&url, &table)?,
+        scratch.join("a.json"),
+        ["app".to_owned()].into(),
+        sink(&url)?,
+        wake,
+    ));
+    sleep(Duration::from_millis(500)).await;
+    writer.publish("app", event).await?;
+    timeout(Duration::from_millis(1500), async {
+        while delivered().await.unwrap_or(0) < 1 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("a committed insert must wake the worker well before the fallback poll")?;
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        delivered().await?,
+        1,
+        "a pushed row and the read that follows deliver it once"
+    );
+    worker.abort();
+
+    // Notifications to an unreachable worker must not break ingest, and polling still delivers.
+    let writer = buffer(&url, &table)?.notify(["http://127.0.0.1:1"])?;
+    let mut wake = Wake::polling();
+    wake.set_poll(Duration::from_millis(100));
+    let worker = tokio::spawn(crate::delivery::run(
+        buffer(&url, &table)?,
+        scratch.join("b.json"),
+        ["app".to_owned()].into(),
+        sink(&url)?,
+        wake,
+    ));
+    writer.publish("app", event).await?;
+    timeout(Duration::from_secs(5), async {
+        while delivered().await.unwrap_or(0) < 3 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("polling must deliver when notifications fail")?;
+    worker.abort();
+    let _ = std::fs::remove_dir_all(scratch);
+    Ok(())
 }

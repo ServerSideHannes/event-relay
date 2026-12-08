@@ -2,56 +2,120 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
-    "image": { "type": "string", "minLength": 1 },
-    "logLevel": { "type": "string" },
-    "kafka": {
+    "image": {
+      "type": "string",
+      "minLength": 1
+    },
+    "logLevel": {
+      "type": "string"
+    },
+    "buffer": {
       "type": "object",
       "properties": {
-        "bootstrapServers": { "type": "string" },
-        "topic": { "type": "string", "minLength": 1 }
+        "url": {
+          "type": "string"
+        },
+        "database": {
+          "type": "string",
+          "minLength": 1
+        },
+        "table": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "ingest": {
       "type": "object",
       "properties": {
-        "configSecret": { "type": "string" },
-        "configMap": { "type": "string" },
-        "corsOrigins": { "type": "string" }
+        "configSecret": {
+          "type": "string"
+        },
+        "configMap": {
+          "type": "string"
+        },
+        "corsOrigins": {
+          "type": "string"
+        }
       }
     },
     "workers": {
       "type": "object",
-      "propertyNames": { "enum": ["clickhouse-json", "clickhouse", "mixpanel"] },
-      "additionalProperties": { "type": "string", "minLength": 1 }
+      "propertyNames": {
+        "enum": [
+          "clickhouse-json",
+          "clickhouse",
+          "mixpanel"
+        ]
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
     },
     "workerConfigMaps": {
       "type": "object",
-      "additionalProperties": { "type": "string" }
+      "additionalProperties": {
+        "type": "string"
+      }
     },
     "workerInitContainers": {
       "type": "object",
-      "additionalProperties": { "type": "array", "items": { "type": "object" } }
-    },
-    "delivery": {
-      "type": "object",
-      "properties": { "replicas": { "type": "integer", "minimum": 1 } }
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      }
     },
     "ingress": {
       "type": "object",
       "properties": {
-        "host": { "type": "string" },
-        "className": { "type": "string" },
-        "tlsSecret": { "type": "string" },
+        "host": {
+          "type": "string"
+        },
+        "className": {
+          "type": "string"
+        },
+        "tlsSecret": {
+          "type": "string"
+        },
         "traefik": {
           "type": "object",
           "properties": {
-            "enabled": { "type": "boolean" },
-            "entryPoints": { "type": "array", "items": { "type": "string" } },
-            "writeKeyId": { "type": "string" }
+            "enabled": {
+              "type": "boolean"
+            },
+            "entryPoints": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "writeKeyId": {
+              "type": "string"
+            }
           }
         }
       }
     },
-    "resources": { "type": "object" }
+    "resources": {
+      "type": "object"
+    },
+    "cursor": {
+      "type": "object",
+      "properties": {
+        "size": {
+          "type": "string",
+          "minLength": 1
+        },
+        "storageClassName": {
+          "type": "string"
+        },
+        "annotations": {
+          "type": "object"
+        }
+      }
+    }
   }
 }

@@ -22,12 +22,12 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::MAX_BODY_BYTES;
-use crate::kafka::Stream;
+use crate::buffer::Buffer;
 
 pub struct State {
     pub sources: Vec<Source>,
     pub script: Bytes,
-    pub stream: Stream,
+    pub buffer: Buffer,
     pub slots: Semaphore,
     pub trusted_proxies: Vec<IpNet>,
 }
@@ -290,7 +290,7 @@ fn normalize(
 }
 
 pub async fn ready(AxumState(state): AxumState<Arc<State>>) -> StatusCode {
-    if state.stream.ready().await {
+    if state.buffer.ready().await {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -390,13 +390,9 @@ async fn publish(
     if events.is_empty() {
         return Ok(());
     }
-    let unavailable = || fail(StatusCode::SERVICE_UNAVAILABLE, "event stream unavailable");
-    let _slot = state.slots.try_acquire().map_err(|_| {
-        tracing::warn!(source = %source.id, "too many concurrent publishes");
-        unavailable()
-    })?;
+    let unavailable = || fail(StatusCode::SERVICE_UNAVAILABLE, "event buffer unavailable");
     let events_len = events.len();
-    let payload = serde_json::to_vec(&Record {
+    let payload = serde_json::to_string(&Record {
         version: 1,
         source: &source.id,
         producer: source.producer.as_deref(),
@@ -409,8 +405,13 @@ async fn publish(
             "event batch is too large",
         ));
     }
-    state.stream.publish(&payload).await.map_err(|error| {
-        tracing::error!(source = %source.id, error = format!("{error:#}"), "Kafka publish failed");
+    let kib = u32::try_from(payload.len().div_ceil(1024).max(1)).unwrap_or(u32::MAX);
+    let _slot = state.slots.try_acquire_many(kib).map_err(|_| {
+        tracing::warn!(source = %source.id, "too many bytes waiting to be published");
+        unavailable()
+    })?;
+    state.buffer.publish(&source.id, &payload).await.map_err(|error| {
+        tracing::error!(source = %source.id, error = format!("{error:#}"), "buffer publish failed");
         unavailable()
     })?;
     tracing::debug!(source = %source.id, producer = source.producer.as_deref().unwrap_or("unknown"), events = events_len, bytes = payload.len(), "published events");

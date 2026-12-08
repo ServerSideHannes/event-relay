@@ -1,5 +1,6 @@
 use std::{
-    env,
+    env, fs,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
@@ -16,12 +17,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use rdkafka::{
-    ClientConfig, Offset, TopicPartitionList,
-    admin::{AdminClient, AdminOptions},
-    client::DefaultClientContext,
-    consumer::{BaseConsumer, CommitMode, Consumer},
-};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
@@ -30,9 +25,17 @@ use tokio::{
 };
 
 use crate::{
+    buffer::{Buffer, NIL},
     delivery::{self, Event, Sink, clickhouse::ClickHouse, mixpanel::Mixpanel},
-    kafka::Stream,
 };
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 struct Mock {
     clickhouse: String,
@@ -111,7 +114,7 @@ async fn mixpanel(
     }
 }
 
-async fn sql(url: &str, query: &str) -> Result<String> {
+pub(super) async fn sql(url: &str, query: &str) -> Result<String> {
     let resp = reqwest::Client::new()
         .post(url)
         .basic_auth("analytics-test", Some("analytics-test"))
@@ -124,68 +127,76 @@ async fn sql(url: &str, query: &str) -> Result<String> {
     Ok(contents.trim().to_owned())
 }
 
-fn prepare(bootstrap: &str, stream: &str, group: &str, sink: Sink) -> JoinHandle<Result<()>> {
-    let (bootstrap, stream, group) = (bootstrap.to_owned(), stream.to_owned(), group.to_owned());
+fn prepare(url: &str, table: &str, path: &Path, sink: Sink) -> JoinHandle<Result<()>> {
+    let (url, table, path) = (url.to_owned(), table.to_owned(), path.to_owned());
     tokio::spawn(async move {
         delivery::run(
-            &bootstrap,
-            &stream,
-            &group,
+            super::buffer(&url, &table)?,
+            path,
             ["app".into(), "website".into()].into(),
             sink,
+            delivery::Wake::polling(),
         )
         .await
     })
 }
 
-fn group_consumer(bootstrap: &str, group: &str) -> Result<BaseConsumer> {
-    Ok(ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
-        .set("group.id", group)
-        .create()?)
+struct Log {
+    buffer: Buffer,
+    ids: Mutex<Vec<String>>,
 }
 
-fn next(bootstrap: &str, stream: &str, group: &str) -> Option<i64> {
-    let mut partitions = TopicPartitionList::new();
-    partitions.add_partition(stream, 0);
-    let committed = group_consumer(bootstrap, group)
-        .ok()?
-        .committed_offsets(partitions, Duration::from_secs(3))
-        .ok()?;
-    match committed.find_partition(stream, 0)?.offset() {
-        Offset::Offset(offset) => Some(offset),
-        _ => None,
-    }
-}
-
-async fn wait(bootstrap: &str, stream: &str, group: &str, offset: i64) -> Result<()> {
-    timeout(Duration::from_secs(20), async {
-        while next(bootstrap, stream, group) != Some(offset) {
-            sleep(Duration::from_millis(100)).await;
+impl Log {
+    async fn append(&self, source: &str, mut events: Vec<Value>) -> Result<()> {
+        for event in &mut events {
+            event["receivedAt"] = json!("2026-12-01T10:00:00.500000Z");
+            if event["timestamp"].is_null() {
+                event["timestamp"] = json!("2026-12-01T10:00:00.123456Z");
+            }
         }
-    })
-    .await
-    .with_context(|| {
-        format!(
-            "group {group} should checkpoint {offset}, found {:?}",
-            next(bootstrap, stream, group)
-        )
-    })?;
-    Ok(())
-}
-
-async fn append(stream: &Stream, source: &str, mut events: Vec<Value>) -> Result<()> {
-    for event in &mut events {
-        event["receivedAt"] = json!("2026-12-01T10:00:00.500000Z");
-        if event["timestamp"].is_null() {
-            event["timestamp"] = json!("2026-12-01T10:00:00.123456Z");
-        }
+        let payload = serde_json::to_string(&json!({"version":1,"source":source,"events":events}))?;
+        let id = self.buffer.publish(source, &payload).await?;
+        self.ids.lock().unwrap().push(id.to_string());
+        Ok(())
     }
-    stream
-        .publish(&serde_json::to_vec(
-            &json!({"version":1,"source":source,"events":events}),
-        )?)
+
+    fn id(&self, index: usize) -> String {
+        self.ids.lock().unwrap()[index].clone()
+    }
+
+    fn next(&self, path: &Path) -> Option<i64> {
+        let bytes = fs::read(path).ok()?;
+        let id = serde_json::from_slice::<Value>(&bytes).ok()?["id"]
+            .as_str()?
+            .to_owned();
+        if id == NIL {
+            return Some(0);
+        }
+        let position = self
+            .ids
+            .lock()
+            .unwrap()
+            .iter()
+            .position(|known| *known == id)?;
+        Some(position as i64 + 1)
+    }
+
+    async fn wait(&self, path: &Path, offset: i64) -> Result<()> {
+        timeout(Duration::from_secs(15), async {
+            while self.next(path) != Some(offset) {
+                sleep(Duration::from_millis(40)).await;
+            }
+        })
         .await
+        .with_context(|| {
+            format!(
+                "cursor {} should reach {offset}, found {:?}",
+                path.display(),
+                self.next(path)
+            )
+        })?;
+        Ok(())
+    }
 }
 
 const SCHEMA: &str = r#"
@@ -396,22 +407,22 @@ async fn evolves_only_allowed_clickhouse_string_columns() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated Kafka and ClickHouse"]
+#[ignore = "requires isolated ClickHouse"]
 async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
-    let bootstrap = env::var("TEST_KAFKA_BOOTSTRAP_SERVERS")?;
     let ch = env::var("TEST_CLICKHOUSE_URL")?;
     let id = uuid::Uuid::new_v4().simple();
-    let topic = format!("event-relay-unmapped-{id}");
-    let table = format!("events_{id}");
-    let group = format!("{topic}-group");
-    super::create_topic(&bootstrap, &topic).await?;
+    let (buffer_table, table) = (format!("buffer_{id}"), format!("events_{id}"));
+    super::create_buffer(&ch, &buffer_table).await?;
+    let scratch = Scratch(env::temp_dir().join(format!("event-relay-unmapped-{id}")));
+    fs::create_dir(&scratch.0)?;
+    let cursor = scratch.0.join("cursor.json");
     sql(
         &ch,
         &format!(
-        "CREATE TABLE default.{table} (message_id String, timestamp DateTime64(6),
-         received_at DateTime64(6), type String, event String, credits_cost Int64, flag UInt8,
-         _unmapped_data String, unmapped_column_count Int64) ENGINE = MergeTree ORDER BY message_id"
-    ),
+            "CREATE TABLE default.{table} (message_id String, timestamp DateTime64(6),
+             received_at DateTime64(6), type String, event String, credits_cost Int64, flag UInt8,
+             _unmapped_data String, unmapped_column_count Int64) ENGINE = MergeTree ORDER BY message_id"
+        ),
     )
     .await?;
     let new_sink = || {
@@ -424,10 +435,14 @@ async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
         .with_string_column_prefixes("experiment_")
     };
     let event = |id, properties| json!({"messageId":id,"type":"track","event":"fixture","properties":properties});
-    let stream = Stream::new(bootstrap.clone(), topic.clone())?;
-    let before = prepare(&bootstrap, &topic, &group, Sink::ClickHouse(new_sink()?));
-    append(&stream, "app", vec![event("01", json!({"credits_cost":1}))]).await?;
-    wait(&bootstrap, &topic, &group, 1).await?;
+    let log = Log {
+        buffer: super::buffer(&ch, &buffer_table)?,
+        ids: Mutex::new(Vec::new()),
+    };
+    let before = prepare(&ch, &buffer_table, &cursor, Sink::ClickHouse(new_sink()?));
+    log.append("app", vec![event("01", json!({"credits_cost":1}))])
+        .await?;
+    log.wait(&cursor, 1).await?;
     before.abort();
     let _ = before.await;
 
@@ -443,20 +458,19 @@ async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
         ("_unmapped_data".into(), json!("caller field")),
         ("unmapped_column_count".into(), json!(99)),
     ]);
-    append(&stream, "app", vec![event("02", json!(extra))]).await?;
-    append(
-        &stream,
+    log.append("app", vec![event("02", json!(extra))]).await?;
+    log.append(
         "app",
         vec![event("03", json!({"credits_cost":7.0,"flag":true}))],
     )
     .await?;
     let after = prepare(
-        &bootstrap,
-        &topic,
-        &group,
+        &ch,
+        &buffer_table,
+        &cursor,
         Sink::ClickHouse(new_sink()?.with_unmapped_fields()),
     );
-    let result = wait(&bootstrap, &topic, &group, 3).await;
+    let result = log.wait(&cursor, 3).await;
     after.abort();
     let _ = after.await;
     result?;
@@ -491,15 +505,17 @@ async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated Kafka and ClickHouse"]
+#[ignore = "requires isolated ClickHouse"]
 async fn local_delivery_contract() -> Result<()> {
-    let bootstrap = env::var("TEST_KAFKA_BOOTSTRAP_SERVERS")?;
     let ch = env::var("TEST_CLICKHOUSE_URL")?;
     let id = uuid::Uuid::new_v4();
     let name = format!("event-relay-delivery-{id}");
-    super::create_topic(&bootstrap, &name).await?;
-    let warehouse_cursor = format!("{name}-clickhouse");
-    let mixpanel_cursor = format!("{name}-mixpanel");
+    let table = format!("buffer_{}", id.simple());
+    super::create_buffer(&ch, &table).await?;
+    let scratch = Scratch(env::temp_dir().join(&name));
+    fs::create_dir(&scratch.0)?;
+    let warehouse_cursor = scratch.0.join("clickhouse.json");
+    let mixpanel_cursor = scratch.0.join("mixpanel.json");
     let state = Arc::new(Mock {
         clickhouse: ch.clone(),
         lost_insert_response: AtomicBool::new(false),
@@ -536,9 +552,11 @@ async fn local_delivery_contract() -> Result<()> {
             "organizationId".into(),
         )?))
     };
-    let stream = Stream::new(bootstrap.clone(), name.clone())?;
-    append(
-        &stream,
+    let log = Log {
+        buffer: super::buffer(&ch, &table)?,
+        ids: Mutex::new(Vec::new()),
+    };
+    log.append(
         "staging",
         vec![json!({"type":"track","event":"test only","messageId":"staging","userId":"staging"})],
     )
@@ -553,8 +571,7 @@ async fn local_delivery_contract() -> Result<()> {
                           "peopleFilters":{"countries":["DK","SE"],"countriesTotal":2}},
         })
     };
-    append(
-        &stream,
+    log.append(
         "app",
         vec![
             signup("trial-new", "2026-11-30T09:00:00.000000Z", "new"),
@@ -562,14 +579,14 @@ async fn local_delivery_contract() -> Result<()> {
         ],
     )
     .await?;
-    append(&stream, "website", vec![
+    log.append("website", vec![
         json!({"type":"page","messageId":"visit","anonymousId":"anon-browser","writeKey":"marketing-test:***",
                "context":{"campaign":{"source":"search"},"page":{"url":"https://example.test/"}},
                "properties":{"experiment_home-hero":"challenger"}}),
         json!({"type":"track","event":"signup_click","messageId":"click","anonymousId":"anon-browser",
                "properties":{"experiment_home-hero":"challenger"}}),
     ]).await.map_err(|err| err.context("publish website fixture"))?;
-    append(&stream, "app", vec![
+    log.append("app", vec![
         json!({"type":"identify","userId":"new-user","anonymousId":"anon-browser","messageId":"identity",
                "traits":{"name":"New User"},"context":{"groupId":"workspace","campaign":{"name":"launch"},
                "page":{"referrer":"https://example.test/","referring_domain":"example.test"}}}),
@@ -580,10 +597,9 @@ async fn local_delivery_contract() -> Result<()> {
                "context":{"groupId":"workspace","library":{"name":"example-extension"}}}),
     ]).await?;
 
-    let ch_worker = prepare(&bootstrap, &name, &warehouse_cursor, warehouse("events")?);
-    let mx_worker = prepare(&bootstrap, &name, &mixpanel_cursor, mix("local-primary")?);
-    wait(&bootstrap, &name, &warehouse_cursor, 4).await?;
-    wait(&bootstrap, &name, &mixpanel_cursor, 1).await?;
+    let ch_worker = prepare(&ch, &table, &warehouse_cursor, warehouse("events")?);
+    let mx_worker = prepare(&ch, &table, &mixpanel_cursor, mix("local-primary")?);
+    log.wait(&warehouse_cursor, 4).await?;
     assert_eq!(sql(&ch, "SELECT count() FROM events").await?, "10");
     assert_eq!(sql(&ch, "SELECT count() FROM events FINAL").await?, "8");
     timeout(Duration::from_secs(3), async {
@@ -640,21 +656,21 @@ async fn local_delivery_contract() -> Result<()> {
     let error = timeout(Duration::from_secs(10), mx_worker)
         .await??
         .unwrap_err();
-    assert!(error.to_string().contains("offset 1"));
+    assert!(error.to_string().contains(&log.id(1)));
     assert!(format!("{error:#}").contains("did not confirm every imported event"));
-    assert_eq!(next(&bootstrap, &name, &mixpanel_cursor), Some(1));
+    assert_eq!(log.next(&mixpanel_cursor), None);
 
     state.mixpanel_mode.store(3, Ordering::SeqCst);
-    let mx_worker = prepare(&bootstrap, &name, &mixpanel_cursor, mix("local-primary")?);
+    let mx_worker = prepare(&ch, &table, &mixpanel_cursor, mix("local-primary")?);
     let error = timeout(Duration::from_secs(10), mx_worker)
         .await??
         .unwrap_err();
     assert!(format!("{error:#}").contains("rejected a profile update"));
-    assert_eq!(next(&bootstrap, &name, &mixpanel_cursor), Some(3));
+    assert_eq!(log.next(&mixpanel_cursor), Some(3));
 
     state.mixpanel_mode.store(2, Ordering::SeqCst);
-    let mx_worker = prepare(&bootstrap, &name, &mixpanel_cursor, mix("local-primary")?);
-    wait(&bootstrap, &name, &mixpanel_cursor, 4).await?;
+    let mx_worker = prepare(&ch, &table, &mixpanel_cursor, mix("local-primary")?);
+    log.wait(&mixpanel_cursor, 4).await?;
     {
         let requests = state.requests.lock().unwrap();
         let payload = |event: &str| {
@@ -703,14 +719,14 @@ async fn local_delivery_contract() -> Result<()> {
     mx_worker.abort();
     let _ = mx_worker.await;
     let before_resume = state.requests.lock().unwrap().len();
-    append(&stream, "app", vec![json!({
+    log.append("app", vec![json!({
         "type":"track","event":"[test]API","messageId":"resume",
         "userId":"api-token","properties":{"apiTokenId":"api-token","organizationId":"workspace"},
     })]).await?;
-    let ch_worker = prepare(&bootstrap, &name, &warehouse_cursor, warehouse("events")?);
-    let mx_worker = prepare(&bootstrap, &name, &mixpanel_cursor, mix("local-primary")?);
-    wait(&bootstrap, &name, &warehouse_cursor, 5).await?;
-    wait(&bootstrap, &name, &mixpanel_cursor, 5).await?;
+    let ch_worker = prepare(&ch, &table, &warehouse_cursor, warehouse("events")?);
+    let mx_worker = prepare(&ch, &table, &mixpanel_cursor, mix("local-primary")?);
+    log.wait(&warehouse_cursor, 5).await?;
+    log.wait(&mixpanel_cursor, 5).await?;
     assert_eq!(sql(&ch, "SELECT count() FROM events FINAL").await?, "9");
     {
         let requests = state.requests.lock().unwrap();
@@ -721,18 +737,13 @@ async fn local_delivery_contract() -> Result<()> {
         );
     }
 
-    let replay_cursor = format!("{name}-clickhouse-replay");
-    let profile_replay_cursor = format!("{name}-mixpanel-replay");
-    let replay = prepare(&bootstrap, &name, &replay_cursor, warehouse("replay")?);
+    let replay_cursor = scratch.0.join("clickhouse-replay.json");
+    let profile_replay_cursor = scratch.0.join("mixpanel-replay.json");
+    let replay = prepare(&ch, &table, &replay_cursor, warehouse("replay")?);
     let before_replay = state.requests.lock().unwrap().len();
-    let profile_replay = prepare(
-        &bootstrap,
-        &name,
-        &profile_replay_cursor,
-        mix("local-replay")?,
-    );
-    wait(&bootstrap, &name, &replay_cursor, 5).await?;
-    wait(&bootstrap, &name, &profile_replay_cursor, 5).await?;
+    let profile_replay = prepare(&ch, &table, &profile_replay_cursor, mix("local-replay")?);
+    log.wait(&replay_cursor, 5).await?;
+    log.wait(&profile_replay_cursor, 5).await?;
     let projection =
         |table| format!("SELECT * FROM {table} FINAL ORDER BY message_id FORMAT JSONEachRow");
     assert_eq!(
@@ -751,17 +762,13 @@ async fn local_delivery_contract() -> Result<()> {
     let _ = replay.await;
     profile_replay.abort();
     let _ = profile_replay.await;
-    let standby = prepare(&bootstrap, &name, &warehouse_cursor, warehouse("events")?);
-    sleep(Duration::from_secs(2)).await;
-    assert!(
-        !standby.is_finished(),
-        "a second replica in the group must stand by"
-    );
-    standby.abort();
-    let _ = standby.await;
+    let locked_worker = prepare(&ch, &table, &warehouse_cursor, warehouse("events")?);
+    let error = timeout(Duration::from_secs(3), locked_worker)
+        .await??
+        .unwrap_err();
+    assert!(error.to_string().contains("cursor already in use"));
 
-    append(
-        &stream,
+    log.append(
         "app",
         vec![json!({
             "type":"track","event":"[test]schema change","messageId":"blocked",
@@ -769,7 +776,7 @@ async fn local_delivery_contract() -> Result<()> {
         })],
     )
     .await?;
-    wait(&bootstrap, &name, &mixpanel_cursor, 6).await?;
+    log.wait(&mixpanel_cursor, 6).await?;
     timeout(Duration::from_secs(5), async {
         while state.rejected_insert.load(Ordering::SeqCst) == 0 {
             sleep(Duration::from_millis(40)).await;
@@ -777,7 +784,7 @@ async fn local_delivery_contract() -> Result<()> {
     })
     .await
     .context("ClickHouse must reject an unknown column")?;
-    assert_eq!(next(&bootstrap, &name, &warehouse_cursor), Some(5));
+    assert_eq!(log.next(&warehouse_cursor), Some(5));
     assert_eq!(sql(&ch, "SELECT count() FROM events FINAL").await?, "9");
     ch_worker.abort();
     let _ = ch_worker.await;
@@ -786,8 +793,8 @@ async fn local_delivery_contract() -> Result<()> {
         "ALTER TABLE events ADD COLUMN verified_new_field String",
     )
     .await?;
-    let ch_worker = prepare(&bootstrap, &name, &warehouse_cursor, warehouse("events")?);
-    wait(&bootstrap, &name, &warehouse_cursor, 6).await?;
+    let ch_worker = prepare(&ch, &table, &warehouse_cursor, warehouse("events")?);
+    log.wait(&warehouse_cursor, 6).await?;
     assert_eq!(
         sql(
             &ch,
@@ -798,93 +805,6 @@ async fn local_delivery_contract() -> Result<()> {
     );
     ch_worker.abort();
     mx_worker.abort();
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", &bootstrap)
-        .create()?;
-    let mut offsets = TopicPartitionList::new();
-    offsets.add_partition_offset(&name, 0, Offset::Offset(1))?;
-    let deleted = admin.delete_records(&offsets, &AdminOptions::new()).await?;
-    deleted
-        .find_partition(&name, 0)
-        .context("missing low watermark")?
-        .error()?;
-    let expired = format!("{name}-expired");
-    let mut stale = TopicPartitionList::new();
-    stale.add_partition_offset(&name, 0, Offset::Offset(0))?;
-    group_consumer(&bootstrap, &expired)?.commit(&stale, CommitMode::Sync)?;
-    let stale = prepare(&bootstrap, &name, &expired, warehouse("replay")?);
-    let error = timeout(Duration::from_secs(20), stale).await??.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("stream offset gap: wanted 0, received 1")
-    );
-    assert_eq!(next(&bootstrap, &name, &expired), Some(0));
     server.abort();
-    Ok(())
-}
-
-async fn mixpanel_replica() -> Result<(Arc<Mock>, Mixpanel, JoinHandle<()>)> {
-    let state = Arc::new(Mock {
-        clickhouse: String::new(),
-        lost_insert_response: AtomicBool::new(false),
-        rejected_insert: AtomicU16::new(0),
-        mixpanel_mode: AtomicU8::new(2),
-        requests: Mutex::new(Vec::new()),
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let sink = Mixpanel::new(
-        &format!("http://{}", listener.local_addr()?),
-        "local-failover".into(),
-        "local-token".into(),
-        ("api".into(), "test".into()),
-        "organizationId".into(),
-    )?;
-    let app = Router::new()
-        .route("/{route}", post(mixpanel))
-        .with_state(state.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Ok((state, sink, server))
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated Kafka"]
-async fn replicas_fail_over_without_losing_or_repeating_records() -> Result<()> {
-    let bootstrap = env::var("TEST_KAFKA_BOOTSTRAP_SERVERS")?;
-    let name = format!("event-relay-failover-{}", uuid::Uuid::new_v4());
-    super::create_topic(&bootstrap, &name).await?;
-    let stream = Stream::new(bootstrap.clone(), name.clone())?;
-    let group = format!("{name}-mixpanel");
-    let record =
-        |id: &str| vec![json!({"type":"track","event":"failover","messageId":id,"userId":"user"})];
-    for id in ["r0", "r1", "r2"] {
-        append(&stream, "app", record(id)).await?;
-    }
-    let (first, sink_a, server_a) = mixpanel_replica().await?;
-    let (second, sink_b, server_b) = mixpanel_replica().await?;
-    let worker_a = prepare(&bootstrap, &name, &group, Sink::Mixpanel(sink_a));
-    let worker_b = prepare(&bootstrap, &name, &group, Sink::Mixpanel(sink_b));
-    wait(&bootstrap, &name, &group, 3).await?;
-    let imports = |state: &Arc<Mock>| state.requests.lock().unwrap().len();
-    let (leader, standby, leader_worker, standby_worker) = if imports(&first) > 0 {
-        (first, second, worker_a, worker_b)
-    } else {
-        (second, first, worker_b, worker_a)
-    };
-    assert_eq!((imports(&leader), imports(&standby)), (3, 0));
-
-    leader_worker.abort();
-    let _ = leader_worker.await;
-    for id in ["r3", "r4"] {
-        append(&stream, "app", record(id)).await?;
-    }
-    wait(&bootstrap, &name, &group, 5).await?;
-    assert_eq!((imports(&leader), imports(&standby)), (3, 2));
-    assert!(!standby_worker.is_finished());
-
-    standby_worker.abort();
-    let _ = standby_worker.await;
-    server_a.abort();
-    server_b.abort();
     Ok(())
 }

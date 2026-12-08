@@ -79,6 +79,13 @@ impl Mixpanel {
         self
     }
 
+    pub fn identity(&self) -> String {
+        format!(
+            "mixpanel:{}:{}:{}",
+            self.url, self.project_id, self.group_key
+        )
+    }
+
     pub(crate) async fn deliver(&self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
         let mut batch = Vec::new();
         let mut counts = DeliveryCounts::default();

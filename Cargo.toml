@@ -3,7 +3,7 @@ name = "event-relay"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Self-hosted event ingestion and delivery for Kafka, ClickHouse, and Mixpanel"
+description = "Self-hosted event ingestion and delivery for ClickHouse and Mixpanel"
 repository = "https://github.com/ServerSideHannes/event-relay"
 publish = false
 
@@ -13,7 +13,6 @@ axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 ipnet = "2"
-rdkafka = "0.40"
 md5 = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 serde = { version = "1", features = ["derive"] }
