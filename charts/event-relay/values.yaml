@@ -2,13 +2,14 @@ image: ghcr.io/serversidehannes/event-relay:edge@sha256:fdd1726b878cbcbbce8d8da8
 
 logLevel: ""
 
+replicas: 2
+
 wal:
   size: 10Gi
   storageClassName: ""
   maxBytes: "8589934592"
   sync: "true"
-  annotations:
-    helm.sh/resource-policy: keep
+  annotations: {}
 
 ingest:
   configSecret: event-relay-ingest

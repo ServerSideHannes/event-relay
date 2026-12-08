@@ -9,6 +9,10 @@
     "logLevel": {
       "type": "string"
     },
+    "replicas": {
+      "type": "integer",
+      "minimum": 1
+    },
     "wal": {
       "type": "object",
       "properties": {

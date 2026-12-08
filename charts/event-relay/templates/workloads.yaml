@@ -13,34 +13,34 @@
 {{- $walDir := "/var/lib/event-relay" }}
 ---
 apiVersion: v1
-kind: PersistentVolumeClaim
+kind: Service
 metadata:
-  name: {{ .Release.Name }}-wal
+  name: {{ .Release.Name }}-ingest-pods
   labels:
     {{- include "event-relay.labels" (dict "root" $ "component" "ingest") | nindent 4 }}
-  {{- with .Values.wal.annotations }}
-  annotations:
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
 spec:
-  accessModes: [ReadWriteOnce]
-  {{- with .Values.wal.storageClassName }}
-  storageClassName: {{ . | quote }}
-  {{- end }}
-  resources:
-    requests:
-      storage: {{ .Values.wal.size }}
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 4 }}
+  ports:
+    - name: http
+      port: 3049
+      targetPort: http
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ .Release.Name }}-ingest
   labels:
     {{- include "event-relay.labels" (dict "root" $ "component" "ingest") | nindent 4 }}
 spec:
-  replicas: 1
-  strategy:
-    type: Recreate
+  replicas: {{ .Values.replicas }}
+  serviceName: {{ .Release.Name }}-ingest-pods
+  podManagementPolicy: Parallel
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
   selector:
     matchLabels:
       {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 6 }}
@@ -54,6 +54,13 @@ spec:
         kubernetes.io/arch: amd64
       securityContext:
         {{- toYaml $podSecurity | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 14 }}
       {{- $init := list }}
       {{- range $sink, $_ := .Values.workers }}
       {{- $init = concat $init (get $.Values.workerInitContainers $sink | default list) }}
@@ -98,11 +105,17 @@ spec:
             httpGet:
               path: /ready
               port: http
+            periodSeconds: 3
+            failureThreshold: 2
             timeoutSeconds: 6
           livenessProbe:
             httpGet:
               path: /health
               port: http
+          lifecycle:
+            preStop:
+              exec:
+                command: [sleep, "5"]
           volumeMounts:
             - name: wal
               mountPath: {{ $walDir }}
@@ -132,7 +145,34 @@ spec:
             - name: wal
               mountPath: {{ $walDir }}
         {{- end }}
-      volumes:
-        - name: wal
-          persistentVolumeClaim:
-            claimName: {{ .Release.Name }}-wal
+  volumeClaimTemplates:
+    - metadata:
+        name: wal
+        labels:
+          {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 10 }}
+        {{- with .Values.wal.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.wal.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.wal.size }}
+{{- if gt (int .Values.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-ingest
+  labels:
+    {{- include "event-relay.labels" (dict "root" $ "component" "ingest") | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 6 }}
+{{- end }}
