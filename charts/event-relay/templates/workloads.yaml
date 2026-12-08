@@ -146,7 +146,9 @@ spec:
               mountPath: {{ $walDir }}
         {{- end }}
   volumeClaimTemplates:
-    - metadata:
+    - apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
         name: wal
         labels:
           {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 10 }}
