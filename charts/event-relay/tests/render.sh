@@ -60,4 +60,21 @@ if render --set-string workers.bogus=x >/dev/null 2>&1; then
 else
   echo "ok   unsupported worker rejected"
 fi
+labels=$(render "${workers[@]}" --set-string ingress.host=x.example)
+check "recommended labels on every resource" "5" "$(count 'helm.sh/chart: event-relay-' <<<"$labels")"
+check "pod templates carry no chart version" "0" "$(awk '/^  template:/{t=1} /^    spec:/{t=0} t' <<<"$labels" | count 'helm.sh/chart')"
+
+check_rejected() {
+  local name=$1; shift
+  if render "$@" >/dev/null 2>&1; then
+    echo "FAIL $name must be rejected" >&2
+    fail=1
+  else
+    echo "ok   $name rejected"
+  fi
+}
+check_rejected "non-integer delivery.replicas" --set-string delivery.replicas=two
+check_rejected "zero delivery.replicas" --set delivery.replicas=0
+check_rejected "non-string worker secret" --set workers.clickhouse=true
+
 exit $fail

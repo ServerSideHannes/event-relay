@@ -2,11 +2,11 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ .Release.Name }}-ingest
+  labels:
+    {{- include "event-relay.labels" (dict "root" $ "component" "ingest") | nindent 4 }}
 spec:
   selector:
-    app.kubernetes.io/name: event-relay
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: ingest
+    {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 4 }}
   ports:
     - name: http
       port: 3049
