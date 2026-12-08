@@ -397,15 +397,13 @@ async fn evolves_only_allowed_clickhouse_string_columns() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires isolated Kafka and ClickHouse"]
-async fn unmapped_fields_do_not_block_clickhouse_cursor() -> Result<()> {
+async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
     let bootstrap = env::var("TEST_KAFKA_BOOTSTRAP_SERVERS")?;
     let ch = env::var("TEST_CLICKHOUSE_URL")?;
     let id = uuid::Uuid::new_v4().simple();
     let topic = format!("event-relay-unmapped-{id}");
     let table = format!("events_{id}");
-    let dir = Scratch(env::temp_dir().join(&topic));
-    fs::create_dir(&dir.0)?;
-    let cursor = dir.0.join("cursor.json");
+    let group = format!("{topic}-group");
     super::create_topic(&bootstrap, &topic).await?;
     sql(
         &ch,
@@ -427,9 +425,9 @@ async fn unmapped_fields_do_not_block_clickhouse_cursor() -> Result<()> {
     };
     let event = |id, properties| json!({"messageId":id,"type":"track","event":"fixture","properties":properties});
     let stream = Stream::new(bootstrap.clone(), topic.clone())?;
-    let before = prepare(&bootstrap, &topic, &cursor, Sink::ClickHouse(new_sink()?));
+    let before = prepare(&bootstrap, &topic, &group, Sink::ClickHouse(new_sink()?));
     append(&stream, "app", vec![event("01", json!({"credits_cost":1}))]).await?;
-    wait(&cursor, 1).await?;
+    wait(&bootstrap, &topic, &group, 1).await?;
     before.abort();
     let _ = before.await;
 
@@ -455,10 +453,10 @@ async fn unmapped_fields_do_not_block_clickhouse_cursor() -> Result<()> {
     let after = prepare(
         &bootstrap,
         &topic,
-        &cursor,
+        &group,
         Sink::ClickHouse(new_sink()?.with_unmapped_fields()),
     );
-    let result = wait(&cursor, 3).await;
+    let result = wait(&bootstrap, &topic, &group, 3).await;
     after.abort();
     let _ = after.await;
     result?;
