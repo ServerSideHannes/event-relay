@@ -48,7 +48,11 @@ async fn create_topic(bootstrap: &str, topic: &str) -> Result<()> {
 }
 
 async fn replay(bootstrap: &str, topic: &str, count: usize) -> Result<Vec<Value>> {
-    let consumer = kafka::reader(bootstrap, topic, 0)?;
+    let consumer = kafka::reader(
+        bootstrap,
+        topic,
+        &format!("replay-{}", uuid::Uuid::new_v4()),
+    )?;
     let mut result = Vec::new();
     for offset in 0..count {
         let delivery = timeout(Duration::from_secs(8), consumer.recv()).await??;

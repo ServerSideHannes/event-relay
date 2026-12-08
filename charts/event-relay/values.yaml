@@ -13,11 +13,8 @@ ingest:
 workers: {}
 workerInitContainers: {}
 
-cursor:
-  size: 1Gi
-  storageClassName: ""
-  annotations:
-    helm.sh/resource-policy: keep
+delivery:
+  replicas: 2
 
 ingress:
   host: ""
