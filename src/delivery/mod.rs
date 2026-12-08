@@ -18,10 +18,7 @@ use serde_json::{Map, Value};
 use tokio::time::sleep;
 
 use self::{clickhouse::ClickHouse, mixpanel::Mixpanel};
-use crate::{
-    ingest::valid_producer,
-    wal::{Position, Reader},
-};
+use crate::wal::{Position, Reader};
 
 pub type Event = Map<String, Value>;
 
@@ -29,17 +26,7 @@ pub type Event = Map<String, Value>;
 struct Record {
     version: u8,
     source: String,
-    producer: Option<String>,
     events: Vec<Event>,
-}
-
-impl Record {
-    fn producer(&self) -> &str {
-        self.producer
-            .as_deref()
-            .filter(|label| valid_producer(label))
-            .unwrap_or("unknown")
-    }
 }
 
 pub enum Sink {
@@ -167,12 +154,9 @@ pub async fn from_env(kind: &str) -> Result<()> {
     let source_list = env::var("ANALYTICS_DELIVERY_SOURCES")?;
     let sources = source_list.split_whitespace().map(str::to_owned).collect();
     let sink = match kind {
-        "clickhouse" => Sink::ClickHouse(ClickHouse::from_env()?.with_string_column_prefixes(
-            &env::var("ANALYTICS_CLICKHOUSE_STRING_COLUMN_PREFIXES").unwrap_or_default(),
-        )?),
-        "clickhouse-json" => Sink::ClickHouse(ClickHouse::from_env()?.with_json_payload()),
+        "clickhouse" => Sink::ClickHouse(ClickHouse::from_env()?),
         "mixpanel" => Sink::Mixpanel(Mixpanel::from_env()?),
-        _ => bail!("expected deliver clickhouse-json, clickhouse, or mixpanel"),
+        _ => bail!("expected deliver clickhouse or mixpanel"),
     };
     run(
         Path::new(&env::var("ANALYTICS_WAL_DIR")?),
@@ -332,26 +316,18 @@ async fn deliver(
             .with_context(|| format!("invalid log record at {at}"))?;
         ensure!(record.version == 1, "unsupported record version at {at}");
         if sources.contains(&record.source) {
-            let producer = record.producer();
             let mut backoff = Duration::from_millis(250);
             let mut attempts = 0u32;
             loop {
                 match sink.deliver(&record.events).await {
                     Ok(counts) => {
                         if attempts > 0 {
-                            tracing::info!(
-                                at,
-                                sink = sink_name,
-                                producer,
-                                attempts,
-                                "delivery recovered"
-                            );
+                            tracing::info!(at, sink = sink_name, attempts, "delivery recovered");
                         }
                         tracing::debug!(
                             at,
                             sink = sink_name,
                             source = %record.source,
-                            producer,
                             processed = record.events.len(),
                             written = counts.written,
                             bot_filtered = counts.bot_filtered,
@@ -368,7 +344,6 @@ async fn deliver(
                             at,
                             sink = sink_name,
                             source = %record.source,
-                            producer,
                             attempts,
                             reason,
                             ?delay,
@@ -379,7 +354,10 @@ async fn deliver(
                         backoff = (backoff * 2).min(Duration::from_secs(30));
                     }
                     Err(Failure::Stop(error)) => {
-                        return Err(error.context(format!("delivery stopped at {at} (sink={sink_name}, source={}, producer={producer})", record.source)));
+                        return Err(error.context(format!(
+                            "delivery stopped at {at} (sink={sink_name}, source={})",
+                            record.source
+                        )));
                     }
                 }
             }
@@ -395,21 +373,6 @@ pub fn text<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-}
-
-#[test]
-fn record_producer_supports_existing_envelopes() {
-    for (field, expected) in [
-        ("", "unknown"),
-        (r#","producer":"backend""#, "backend"),
-        (r#","producer":"https://example.test/secret""#, "unknown"),
-    ] {
-        let record: Record = serde_json::from_str(&format!(
-            r#"{{"version":1,"source":"app","events":[]{field}}}"#
-        ))
-        .unwrap();
-        assert_eq!(record.producer(), expected);
-    }
 }
 
 #[cfg(test)]

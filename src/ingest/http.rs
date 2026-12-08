@@ -45,7 +45,6 @@ struct SourceConfig {
     id: String,
     key: String,
     client: Client,
-    producer: Option<String>,
 }
 
 pub struct Source {
@@ -53,7 +52,6 @@ pub struct Source {
     key: [u8; 32],
     masked_key: String,
     client: Client,
-    producer: Option<String>,
 }
 
 impl Source {
@@ -65,10 +63,6 @@ impl Source {
             ensure!(
                 !config.id.is_empty() && !config.key.is_empty(),
                 "empty source ID or write key"
-            );
-            ensure!(
-                config.producer.as_deref().is_none_or(valid_producer),
-                "invalid source producer label"
             );
             let key = hash(&config.key);
             ensure!(
@@ -84,19 +78,10 @@ impl Source {
                 key,
                 masked_key,
                 client: config.client,
-                producer: config.producer,
             });
         }
         Ok(sources)
     }
-}
-
-pub(crate) fn valid_producer(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 32
-        && label
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
 fn hash(key: &str) -> [u8; 32] {
@@ -118,8 +103,6 @@ struct Batch {
 struct Record<'a> {
     version: u8,
     source: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    producer: Option<&'a str>,
     events: Vec<Fields>,
 }
 
@@ -395,7 +378,6 @@ async fn publish(
     let payload = serde_json::to_vec(&Record {
         version: 1,
         source: &source.id,
-        producer: source.producer.as_deref(),
         events,
     })
     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "could not encode events"))?;
@@ -415,7 +397,7 @@ async fn publish(
         tracing::error!(source = %source.id, error = format!("{error:#}"), "write-ahead log append failed");
         unavailable()
     })?;
-    tracing::debug!(source = %source.id, producer = source.producer.as_deref().unwrap_or("unknown"), events = events_len, bytes, "published events");
+    tracing::debug!(source = %source.id, events = events_len, bytes, "published events");
     Ok(())
 }
 

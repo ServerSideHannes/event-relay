@@ -16,8 +16,8 @@ mod delivery;
 
 const SOURCES: &str = r#"[
     {"id":"app", "key":"test-browser", "client":"browser"},
-    {"id":"app", "key":"test-server", "client":"server", "producer":"backend"},
-    {"id":"website", "key":"test-website:test-secret", "client":"browser", "producer":"marketing"}
+    {"id":"app", "key":"test-server", "client":"server"},
+    {"id":"website", "key":"test-website:test-secret", "client":"browser"}
 ]"#;
 
 async fn replay(dir: &Path, count: usize) -> Result<Vec<Value>> {
@@ -39,7 +39,7 @@ async fn replay(dir: &Path, count: usize) -> Result<Vec<Value>> {
 #[tokio::test]
 async fn ingest_contract() -> Result<()> {
     let dir = crate::wal::scratch("ingest");
-    let transport = Wal::open(&dir, u64::MAX, vec![], true)?;
+    let transport = Wal::open(&dir, u64::MAX, vec![])?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let script = if let Some(path) = env::var_os("TEST_SDK_FILE") {
@@ -210,10 +210,7 @@ async fn ingest_contract() -> Result<()> {
         TimeDelta::seconds(2)
     );
     assert_eq!(before[0]["events"][1]["userId"], "token");
-    assert_eq!(before[0]["producer"], "backend");
     assert_eq!(before[1]["source"], "website");
-    assert_eq!(before[1]["producer"], "marketing");
-    assert!(before[4].get("producer").is_none());
     assert_eq!(before[1]["events"][0]["properties"]["experiment_demo"], "a");
     assert_eq!(before[2]["events"][0]["traits"]["plan"], "trial");
     assert_eq!(before[3]["events"][0]["groupId"], "org");
@@ -237,7 +234,7 @@ async fn ingest_contract() -> Result<()> {
     assert_eq!(all[..5], before);
     assert_eq!(all[5]["events"][0]["messageId"], "after");
 
-    drop(Wal::open(&dir, u64::MAX, vec![], true)?);
+    drop(Wal::open(&dir, u64::MAX, vec![])?);
     assert_eq!(replay(&dir, 6).await?, all, "records survive a restart");
     Ok(())
 }
@@ -246,7 +243,9 @@ async fn ingest_contract() -> Result<()> {
 fn rejects_empty_or_ambiguous_source_settings() {
     assert!(Source::load("[]").is_err());
     assert!(Source::load(r#"[{"id":"app","key":"","client":"server"}]"#).is_err());
-    assert!(Source::load(r#"[{"id":"app","key":"test","client":"server","producer":"https://example.test/secret"}]"#).is_err());
+    assert!(
+        Source::load(r#"[{"id":"app","key":"test","client":"server","producer":"x"}]"#).is_err()
+    );
     assert!(
         Source::load(
             r#"[

@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::Semaphore};
 use tower_http::{cors::CorsLayer, decompression::RequestDecompressionLayer, trace::TraceLayer};
 
+pub(super) use self::http::Source;
 use self::http::State;
-pub(super) use self::http::{Source, valid_producer};
 use crate::wal::Wal;
 
 pub(super) const SDK_SHA256: &str =
@@ -52,7 +52,6 @@ pub(super) async fn serve() -> Result<()> {
             .split_whitespace()
             .map(str::to_owned)
             .collect(),
-        !env::var("ANALYTICS_WAL_SYNC").is_ok_and(|value| value == "false"),
     )?;
     let trusted_proxies = env::var("ANALYTICS_TRUSTED_PROXIES")
         .unwrap_or_default()

@@ -26,16 +26,6 @@
         "maxBytes": {
           "type": "string",
           "pattern": "^[0-9]+$"
-        },
-        "sync": {
-          "type": "string",
-          "enum": [
-            "true",
-            "false"
-          ]
-        },
-        "annotations": {
-          "type": "object"
         }
       }
     },
@@ -43,9 +33,6 @@
       "type": "object",
       "properties": {
         "configSecret": {
-          "type": "string"
-        },
-        "configMap": {
           "type": "string"
         },
         "corsOrigins": {
@@ -57,7 +44,6 @@
       "type": "object",
       "propertyNames": {
         "enum": [
-          "clickhouse-json",
           "clickhouse",
           "mixpanel"
         ]
@@ -71,46 +57,6 @@
       "type": "object",
       "additionalProperties": {
         "type": "string"
-      }
-    },
-    "workerInitContainers": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "array",
-        "items": {
-          "type": "object"
-        }
-      }
-    },
-    "ingress": {
-      "type": "object",
-      "properties": {
-        "host": {
-          "type": "string"
-        },
-        "className": {
-          "type": "string"
-        },
-        "tlsSecret": {
-          "type": "string"
-        },
-        "traefik": {
-          "type": "object",
-          "properties": {
-            "enabled": {
-              "type": "boolean"
-            },
-            "entryPoints": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "writeKeyId": {
-              "type": "string"
-            }
-          }
-        }
       }
     },
     "resources": {

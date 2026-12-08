@@ -97,7 +97,6 @@ fn frame_at(bytes: &[u8]) -> Frame {
 }
 
 struct Shared {
-    sync: bool,
     failed: AtomicBool,
     total_bytes: AtomicU64,
     max_bytes: u64,
@@ -165,13 +164,10 @@ impl Active {
             sync_dir(&self.dir)?;
             (self.id, self.file, self.len) = (id, file, 0);
         }
-        let result = self.file.write_all(frames).and_then(|()| {
-            if shared.sync {
-                self.file.sync_data()
-            } else {
-                Ok(())
-            }
-        });
+        let result = self
+            .file
+            .write_all(frames)
+            .and_then(|()| self.file.sync_data());
         if let Err(error) = result {
             let _ = self.file.set_len(self.len);
             return Err(error);
@@ -218,10 +214,7 @@ pub struct Wal {
 impl Wal {
     /// `consumers` are the delivery workers whose cursors gate segment deletion. With none, closed
     /// segments are deleted straight away, so an ingest-only deployment keeps nothing.
-    ///
-    /// With `sync` off, an acknowledged record survives a process crash but not a power or node loss,
-    /// which is the durability a single Kafka broker gives with its default flush policy.
-    pub fn open(dir: &Path, max_bytes: u64, consumers: Vec<String>, sync: bool) -> Result<Self> {
+    pub fn open(dir: &Path, max_bytes: u64, consumers: Vec<String>) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let active = Active::recover(dir)?;
         let total: u64 = segments(dir)?
@@ -233,7 +226,6 @@ impl Wal {
             })
             .sum();
         let shared = Arc::new(Shared {
-            sync,
             failed: AtomicBool::new(false),
             total_bytes: AtomicU64::new(total),
             max_bytes,
@@ -458,7 +450,7 @@ mod tests {
     #[tokio::test]
     async fn appended_records_are_read_in_order_and_survive_concurrent_writers() {
         let dir = scratch("order");
-        let wal = Arc::new(Wal::open(&dir, u64::MAX, vec!["w".into()], true).unwrap());
+        let wal = Arc::new(Wal::open(&dir, u64::MAX, vec!["w".into()]).unwrap());
         let mut tasks = Vec::new();
         for writer in 0..8u8 {
             let wal = wal.clone();
@@ -491,7 +483,7 @@ mod tests {
     async fn a_torn_tail_is_cut_off_on_recovery_and_a_resumed_reader_sees_the_new_record() {
         let dir = scratch("torn");
         {
-            let wal = Wal::open(&dir, u64::MAX, vec![], true).unwrap();
+            let wal = Wal::open(&dir, u64::MAX, vec![]).unwrap();
             wal.publish(b"one".to_vec()).await.unwrap();
             wal.publish(b"two".to_vec()).await.unwrap();
         }
@@ -503,7 +495,7 @@ mod tests {
         let mut reader = Reader::new(&dir, Position::default());
         assert_eq!(drain(&mut reader), [b"one".to_vec(), b"two".to_vec()]);
         assert_eq!(reader.position().offset, 2 * (HEADER as u64 + 3));
-        let wal = Wal::open(&dir, u64::MAX, vec![], true).unwrap();
+        let wal = Wal::open(&dir, u64::MAX, vec![]).unwrap();
         wal.publish(b"three".to_vec()).await.unwrap();
         assert_eq!(reader.next().unwrap().unwrap(), b"three");
     }
@@ -512,7 +504,7 @@ mod tests {
     async fn segments_roll_and_are_deleted_only_after_every_consumer_passed_them() {
         let dir = scratch("gc");
         let big = vec![7u8; 3 * 1024 * 1024];
-        let wal = Wal::open(&dir, u64::MAX, vec!["a".into(), "b".into()], true).unwrap();
+        let wal = Wal::open(&dir, u64::MAX, vec!["a".into(), "b".into()]).unwrap();
         for _ in 0..30 {
             wal.publish(big.clone()).await.unwrap();
         }
@@ -546,7 +538,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_log_rejects_new_records_and_reports_not_ready() {
         let dir = scratch("full");
-        let wal = Wal::open(&dir, 100, vec![], true).unwrap();
+        let wal = Wal::open(&dir, 100, vec![]).unwrap();
         assert!(wal.ready().await);
         wal.publish(vec![1; 200]).await.unwrap();
         assert!(!wal.ready().await);
@@ -556,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn a_cursor_past_a_lost_tail_resumes_at_the_end() {
         let dir = scratch("clamp");
-        let wal = Wal::open(&dir, u64::MAX, vec![], true).unwrap();
+        let wal = Wal::open(&dir, u64::MAX, vec![]).unwrap();
         wal.publish(b"one".to_vec()).await.unwrap();
         let mut reader = Reader::new(
             &dir,

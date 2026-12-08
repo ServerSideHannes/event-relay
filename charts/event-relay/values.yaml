@@ -8,26 +8,13 @@ wal:
   size: 10Gi
   storageClassName: ""
   maxBytes: "8589934592"
-  sync: "true"
-  annotations: {}
 
 ingest:
   configSecret: event-relay-ingest
-  configMap: ""
   corsOrigins: ""
 
 workers: {}
 workerConfigMaps: {}
-workerInitContainers: {}
-
-ingress:
-  host: ""
-  className: ""
-  tlsSecret: ""
-  traefik:
-    enabled: false
-    entryPoints: [websecure]
-    writeKeyId: ""
 
 resources:
   requests:

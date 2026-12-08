@@ -15,21 +15,10 @@ pub struct Mixpanel {
     auth: (String, String),
     group_key: String,
     client: Client,
-    filter_bots: bool,
-    send_identify_events: bool,
 }
 
 impl Mixpanel {
     pub fn from_env() -> Result<Self> {
-        let read_flag = |name| match env::var(name) {
-            Ok(value) => value
-                .parse::<bool>()
-                .with_context(|| format!("invalid {name}")),
-            Err(env::VarError::NotPresent) => Ok(false),
-            Err(error) => Err(error.into()),
-        };
-        let filter_bots = read_flag("ANALYTICS_MIXPANEL_FILTER_BOTS")?;
-        let send_identify_events = read_flag("ANALYTICS_MIXPANEL_SEND_IDENTIFY_EVENTS")?;
         Self::new(
             &env::var("ANALYTICS_SINK_URL")?,
             env::var("ANALYTICS_MIXPANEL_PROJECT_ID")?,
@@ -40,7 +29,6 @@ impl Mixpanel {
             ),
             env::var("ANALYTICS_MIXPANEL_GROUP_KEY")?,
         )
-        .map(|sink| sink.with_options(filter_bots, send_identify_events))
     }
 
     pub fn new(
@@ -68,22 +56,14 @@ impl Mixpanel {
             auth,
             group_key,
             client: http()?,
-            filter_bots: false,
-            send_identify_events: false,
         })
-    }
-
-    pub fn with_options(mut self, filter_bots: bool, send_identify_events: bool) -> Self {
-        self.filter_bots = filter_bots;
-        self.send_identify_events = send_identify_events;
-        self
     }
 
     pub(crate) async fn deliver(&self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
         let mut batch = Vec::new();
         let mut counts = DeliveryCounts::default();
         for event in events {
-            if self.filter_bots && is_bot(event) {
+            if is_bot(event) {
                 counts.bot_filtered += 1;
                 continue;
             }
@@ -93,9 +73,7 @@ impl Mixpanel {
                     counts.written += self.import(&batch).await?;
                     batch.clear();
                     counts.profile_updates += usize::from(self.identify(event).await?);
-                    if self.send_identify_events {
-                        batch.push(self.track_event(event)?);
-                    }
+                    batch.push(self.track_event(event)?);
                 }
                 Some("group") => {
                     counts.written += self.import(&batch).await?;

@@ -48,31 +48,25 @@ check "no standalone volume claim" "0" "$(count '^kind: PersistentVolumeClaim' <
 check "every container mounts the log volume" "3" "$(count 'mountPath: /var/lib/event-relay' <<<"$out")"
 check "ingest gates log cleanup on both sinks" "1" "$(count 'value: "clickhouse mixpanel"' <<<"$out")"
 check "worker secrets are mounted" "2" "$(count 'name: "(ch|mp)-secret"' <<<"$out")"
-check "no Kafka settings remain" "0" "$(grep -ci kafka <<<"$out" || true)"
+
 check "volumes survive uninstall and scale-down" "2" "$(count 'when(Deleted|Scaled): Retain' <<<"$out")"
 
 check "RUST_LOG unset by default" "0" "$(count 'RUST_LOG' <<<"$out")"
 logged=$(render "${workers[@]}" --set-string 'logLevel=event_relay=debug\,warn')
 check "RUST_LOG reaches ingest and both sinks" "3" "$(count 'value: "event_relay=debug,warn"' <<<"$logged")"
 
-init=$(render "${workers[@]}" --set 'workerInitContainers.mixpanel[0].name=wait' --set 'workerInitContainers.mixpanel[0].image=busybox')
-check "init container only for an enabled worker" "1" "$(count 'name: wait' <<<"$init")"
-other=$(render --set-string workers.clickhouse=ch-secret --set 'workerInitContainers.mixpanel[0].name=wait' --set 'workerInitContainers.mixpanel[0].image=busybox')
-check "init container of a disabled worker is skipped" "0" "$(count 'name: wait' <<<"$other")"
-
 check "no ConfigMap reference by default" "0" "$(count 'configMapRef' <<<"$out")"
-cm=$(render "${workers[@]}" --set-string ingest.configMap=ing-cm --set-string workerConfigMaps.mixpanel=mp-cm)
-check "ConfigMaps reach ingest and the named worker only" "2" "$(count 'name: "(ing|mp)-cm"' <<<"$cm")"
+cm=$(render "${workers[@]}" --set-string workerConfigMaps.mixpanel=mp-cm)
+check "a ConfigMap reaches the named worker only" "1" "$(count 'name: "mp-cm"' <<<"$cm")"
 check "Secrets are still mounted beside ConfigMaps" "3" "$(count 'name: "(ch|mp)-secret"|name: "event-relay-ingest"' <<<"$cm")"
 check_rejected "ConfigMap for a disabled worker" --set-string workers.clickhouse=ch-secret --set-string workerConfigMaps.mixpanel=mp-cm
 check_rejected "unsupported worker" --set-string workers.bogus=x
 check_rejected "non-string worker secret" --set workers.clickhouse=true
 check_rejected "non-numeric log size limit" --set-string wal.maxBytes=lots
 check_rejected "zero replicas" --set replicas=0
-check_rejected "unknown sync mode" --set-string wal.sync=maybe
 
-labels=$(render "${workers[@]}" --set-string ingress.host=x.example)
-check "recommended labels on every resource" "5" "$(count 'helm.sh/chart: event-relay-' <<<"$labels")"
+labels=$(render "${workers[@]}")
+check "recommended labels on every resource" "4" "$(count 'helm.sh/chart: event-relay-' <<<"$labels")"
 check "pod templates carry no chart version" "0" "$(awk '/^  template:/{t=1} /^    spec:/{t=0} t' <<<"$labels" | count 'helm.sh/chart')"
 
 exit $fail
