@@ -8,9 +8,11 @@ kafka:
 
 ingest:
   configSecret: event-relay-ingest
+  configMap: ""
   corsOrigins: ""
 
 workers: {}
+workerConfigMaps: {}
 workerInitContainers: {}
 
 delivery:

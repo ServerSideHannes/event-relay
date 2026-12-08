@@ -43,6 +43,17 @@ check "init container only for an enabled worker" "1" "$(count 'name: wait' <<<"
 other=$(render --set-string workers.clickhouse=ch-secret --set 'workerInitContainers.mixpanel[0].name=wait' --set 'workerInitContainers.mixpanel[0].image=busybox')
 check "init container of a disabled worker is skipped" "0" "$(count 'name: wait' <<<"$other")"
 
+check "no ConfigMap reference by default" "0" "$(count 'configMapRef' <<<"$out")"
+cm=$(render "${workers[@]}" --set-string ingest.configMap=ing-cm --set-string workerConfigMaps.mixpanel=mp-cm)
+check "ConfigMaps reach ingest and the named worker only" "2" "$(count 'name: "(ing|mp)-cm"' <<<"$cm")"
+check "Secrets are still mounted beside ConfigMaps" "3" "$(count 'name: "(ch|mp)-secret"|name: "event-relay-ingest"' <<<"$cm")"
+if render --set-string workers.clickhouse=ch-secret --set-string workerConfigMaps.mixpanel=mp-cm >/dev/null 2>&1; then
+  echo "FAIL ConfigMap for a disabled worker must be rejected" >&2
+  fail=1
+else
+  echo "ok   ConfigMap for a disabled worker rejected"
+fi
+
 if render --set-string workers.bogus=x >/dev/null 2>&1; then
   echo "FAIL unsupported worker must be rejected" >&2
   fail=1
