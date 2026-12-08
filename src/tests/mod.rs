@@ -1,23 +1,15 @@
-use std::{env, process::Command, time::Duration};
+use std::{env, path::Path, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta};
-use rdkafka::{
-    ClientConfig, Message,
-    admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
-    client::DefaultClientContext,
-};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{
-    net::TcpListener,
-    time::{sleep, timeout},
-};
+use tokio::{net::TcpListener, time::sleep};
 
 use crate::{
     ingest::{MAX_BODY_BYTES, SDK_SHA256, Source, app},
-    kafka::{self, Stream},
+    wal::{Reader, Wal},
 };
 
 mod delivery;
@@ -28,60 +20,26 @@ const SOURCES: &str = r#"[
     {"id":"website", "key":"test-website:test-secret", "client":"browser", "producer":"marketing"}
 ]"#;
 
-async fn create_topic(bootstrap: &str, topic: &str) -> Result<()> {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
-        .create()?;
-    let info =
-        [NewTopic::new(topic, 1, TopicReplication::Fixed(1)).set("max.message.bytes", "2162688")];
-    let response = admin
-        .create_topics(
-            &info,
-            &AdminOptions::new().operation_timeout(Some(Duration::from_secs(10))),
-        )
-        .await?;
-    ensure!(
-        matches!(response.as_slice(), [Ok(_)]),
-        "local topic creation failed: {response:?}"
-    );
-    Ok(())
-}
-
-async fn replay(bootstrap: &str, topic: &str, count: usize) -> Result<Vec<Value>> {
-    let consumer = kafka::reader(
-        bootstrap,
-        topic,
-        &format!("replay-{}", uuid::Uuid::new_v4()),
-    )?;
+async fn replay(dir: &Path, count: usize) -> Result<Vec<Value>> {
+    let mut reader = Reader::new(dir, Reader::oldest(dir)?);
     let mut result = Vec::new();
-    for offset in 0..count {
-        let delivery = timeout(Duration::from_secs(8), consumer.recv()).await??;
-        assert_eq!(delivery.offset(), offset as i64);
-        result.push(serde_json::from_slice(
-            delivery.payload().context("missing local Kafka payload")?,
-        )?);
+    for _ in 0..800 {
+        while let Some(payload) = reader.next()? {
+            result.push(serde_json::from_slice(&payload)?);
+        }
+        if result.len() >= count {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
     }
+    assert_eq!(result.len(), count, "records in the log");
     Ok(result)
 }
 
-fn docker(args: &[&str]) -> Result<()> {
-    let status = Command::new("docker").args(args).status()?;
-    ensure!(status.success(), "docker command failed: {args:?}");
-    Ok(())
-}
-
 #[tokio::test]
-#[ignore = "requires an isolated Kafka Docker container"]
-async fn broker_contract() -> Result<()> {
-    let url = env::var("TEST_KAFKA_BOOTSTRAP_SERVERS")?;
-    let container = env::var("TEST_KAFKA_CONTAINER")?;
-    let name = format!("event-relay-test-{}", uuid::Uuid::new_v4());
-    let transport = Stream::new(url.clone(), name.clone())?;
-    assert!(
-        !transport.ready().await,
-        "an absent topic must not report ready"
-    );
-    create_topic(&url, &name).await?;
+async fn ingest_contract() -> Result<()> {
+    let dir = crate::wal::scratch("ingest");
+    let transport = Wal::open(&dir, u64::MAX, vec![], true)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let script = if let Some(path) = env::var_os("TEST_SDK_FILE") {
@@ -233,7 +191,7 @@ async fn broker_contract() -> Result<()> {
             .await?;
         assert_eq!(resp, json!({"ok":true}));
     }
-    let before = replay(&url, &name, 5).await?;
+    let before = replay(&dir, 5).await?;
     assert_eq!(
         before[0]["events"][0]["context"],
         json!({
@@ -266,29 +224,7 @@ async fn broker_contract() -> Result<()> {
     assert!(before[4]["events"][0].get("writeKey").is_none());
     assert!(before[4]["events"][0].get("requestIp").is_none());
     assert!(before[4]["events"][0]["context"].get("headers").is_none());
-    assert_eq!(replay(&url, &name, 5).await?, before);
 
-    docker(&["pause", &container])?;
-    let outage = send(
-        "track",
-        "test-browser",
-        json!({"event":"[test]outage","messageId":"outage"}),
-    )
-    .send()
-    .await;
-    docker(&["unpause", &container])?;
-    assert_eq!(outage?.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-    docker(&["restart", &container])?;
-    timeout(Duration::from_secs(45), async {
-        while !ready().send().await.is_ok_and(|r| r.status().is_success()) {
-            sleep(Duration::from_millis(250)).await;
-        }
-    })
-    .await
-    .context("broker did not reconnect")?;
-    let after = replay(&url, &name, 5).await?;
-    assert_eq!(after, before);
     send(
         "track",
         "test-browser",
@@ -297,18 +233,12 @@ async fn broker_contract() -> Result<()> {
     .send()
     .await?
     .error_for_status()?;
-    let replayed = replay(&url, &name, 6).await?;
-    let tail = replayed.last().unwrap()["events"][0]["messageId"]
-        .as_str()
-        .unwrap();
-    // A timed-out publish can still land after the broker unpauses.
-    assert!(matches!(tail, "outage" | "after"));
-    let replayed = if tail == "outage" {
-        replay(&url, &name, 7).await?
-    } else {
-        replayed
-    };
-    assert_eq!(replayed.last().unwrap()["events"][0]["messageId"], "after");
+    let all = replay(&dir, 6).await?;
+    assert_eq!(all[..5], before);
+    assert_eq!(all[5]["events"][0]["messageId"], "after");
+
+    drop(Wal::open(&dir, u64::MAX, vec![], true)?);
+    assert_eq!(replay(&dir, 6).await?, all, "records survive a restart");
     Ok(())
 }
 

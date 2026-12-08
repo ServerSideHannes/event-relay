@@ -2,9 +2,14 @@ image: ghcr.io/serversidehannes/event-relay:edge@sha256:fdd1726b878cbcbbce8d8da8
 
 logLevel: ""
 
-kafka:
-  bootstrapServers: ""
-  topic: analytics.events
+replicas: 2
+
+wal:
+  size: 10Gi
+  storageClassName: ""
+  maxBytes: "8589934592"
+  sync: "true"
+  annotations: {}
 
 ingest:
   configSecret: event-relay-ingest
@@ -14,9 +19,6 @@ ingest:
 workers: {}
 workerConfigMaps: {}
 workerInitContainers: {}
-
-delivery:
-  replicas: 2
 
 ingress:
   host: ""

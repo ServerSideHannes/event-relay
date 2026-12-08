@@ -1,6 +1,6 @@
 mod http;
 
-use std::{env, sync::Arc, time::Duration};
+use std::{env, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -16,11 +16,14 @@ use tower_http::{cors::CorsLayer, decompression::RequestDecompressionLayer, trac
 
 use self::http::State;
 pub(super) use self::http::{Source, valid_producer};
-use crate::kafka::Stream;
+use crate::wal::Wal;
 
 pub(super) const SDK_SHA256: &str =
     "33670bcad77d418de3f6d702e0d0f4e85a5c2cf0cfe0200347e9385d51ac8eb3";
 pub(super) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+// Bounds what waits for the log: 64 MiB, the worst case of 32 maximum-size requests.
+const IN_FLIGHT_KIB: usize = 64 * 1024;
+const DEFAULT_WAL_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 pub(super) async fn serve() -> Result<()> {
     let sources = Source::load(&env::var("ANALYTICS_SOURCES")?)?;
@@ -36,9 +39,20 @@ pub(super) async fn serve() -> Result<()> {
         .split_whitespace()
         .map(str::parse)
         .collect::<Result<Vec<HeaderValue>, _>>()?;
-    let stream = Stream::new(
-        env::var("ANALYTICS_KAFKA_BOOTSTRAP_SERVERS")?,
-        env::var("ANALYTICS_KAFKA_TOPIC")?,
+    let wal = Wal::open(
+        Path::new(&env::var("ANALYTICS_WAL_DIR")?),
+        env::var("ANALYTICS_WAL_MAX_BYTES")
+            .ok()
+            .map(|value| value.parse())
+            .transpose()
+            .context("invalid ANALYTICS_WAL_MAX_BYTES")?
+            .unwrap_or(DEFAULT_WAL_MAX_BYTES),
+        env::var("ANALYTICS_WAL_CONSUMERS")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect(),
+        !env::var("ANALYTICS_WAL_SYNC").is_ok_and(|value| value == "false"),
     )?;
     let trusted_proxies = env::var("ANALYTICS_TRUSTED_PROXIES")
         .unwrap_or_default()
@@ -57,7 +71,7 @@ pub(super) async fn serve() -> Result<()> {
         trusted_proxies = trusted_proxies.len(),
         "ingest configured"
     );
-    let router = app(stream, sources, script.into(), origins, trusted_proxies);
+    let router = app(wal, sources, script.into(), origins, trusted_proxies);
     let bind = env::var("ANALYTICS_BIND").unwrap_or_else(|_| "127.0.0.1:3049".into());
     let listener = TcpListener::bind(bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "ingest listening");
@@ -72,7 +86,7 @@ pub(super) async fn serve() -> Result<()> {
 }
 
 pub(super) fn app(
-    stream: Stream,
+    wal: Wal,
     sources: Vec<Source>,
     script: axum::body::Bytes,
     origins: Vec<HeaderValue>,
@@ -103,8 +117,8 @@ pub(super) fn app(
         .with_state(Arc::new(State {
             sources,
             script,
-            stream,
-            slots: Semaphore::new(32),
+            wal,
+            slots: Semaphore::new(IN_FLIGHT_KIB),
             trusted_proxies,
         }))
 }

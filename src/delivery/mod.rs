@@ -1,21 +1,27 @@
 pub(crate) mod clickhouse;
 pub(crate) mod mixpanel;
 
-use std::{collections::BTreeSet, env, time::Duration};
+use std::{
+    collections::BTreeSet,
+    env,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Write},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail, ensure};
-use rdkafka::{
-    Message, Offset,
-    consumer::{CommitMode, Consumer},
-    error::KafkaError,
-};
 use reqwest::{Client, Response, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::time::sleep;
 
 use self::{clickhouse::ClickHouse, mixpanel::Mixpanel};
-use crate::ingest::valid_producer;
+use crate::{
+    ingest::valid_producer,
+    wal::{Position, Reader},
+};
 
 pub type Event = Map<String, Value>;
 
@@ -168,23 +174,13 @@ pub async fn from_env(kind: &str) -> Result<()> {
         "mixpanel" => Sink::Mixpanel(Mixpanel::from_env()?),
         _ => bail!("expected deliver clickhouse-json, clickhouse, or mixpanel"),
     };
-    let group = env::var("ANALYTICS_DELIVERY_GROUP")
-        .unwrap_or_else(|_| format!("event-relay-deliver-{kind}"));
-    let bootstrap = env::var("ANALYTICS_KAFKA_BOOTSTRAP_SERVERS")?;
-    let topic = env::var("ANALYTICS_KAFKA_TOPIC")?;
-    tokio::select! {
-        result = run(
-            &bootstrap,
-            &topic,
-            &group,
-            sources,
-            sink,
-        ) => result,
-        () = terminated() => {
-            tracing::info!("shutdown requested, leaving the consumer group");
-            Ok(())
-        }
-    }
+    run(
+        Path::new(&env::var("ANALYTICS_WAL_DIR")?),
+        kind,
+        sources,
+        sink,
+    )
+    .await
 }
 
 async fn terminated() {
@@ -196,60 +192,145 @@ async fn terminated() {
     }
 }
 
-/// Replicas sharing `group` elect one active deliverer through Kafka's consumer group: the
-/// topic has one partition, so exactly one member receives it and the others stand by. The
-/// committed group offset is the durable checkpoint, written after each record is delivered
-/// (at-least-once; the sinks deduplicate replays).
-pub async fn run(
-    bootstrap: &str,
-    topic: &str,
-    group: &str,
-    sources: BTreeSet<String>,
-    sink: Sink,
-) -> Result<()> {
+const POLL: Duration = Duration::from_millis(1);
+const IDLE_POLL: Duration = Duration::from_millis(10);
+const IDLE_AFTER: u32 = 200;
+// The durable cursor is replaced atomically and fsynced every SYNC_EVERY records or SYNC_AFTER, and whenever
+// the worker goes idle. Between those, every record is also written, without fsync, to a fixed-size live file:
+// it survives a process crash (so replay stays at the one in-flight record) but may be torn or lost on power
+// loss, in which case startup falls back to the durable file.
+const SYNC_EVERY: u32 = 32;
+const SYNC_AFTER: Duration = Duration::from_millis(100);
+const LIVE_SIZE: usize = 128;
+
+struct Cursor {
+    path: PathBuf,
+    live: File,
+    pos: Position,
+    unsynced: u32,
+    synced_at: Instant,
+    _lock: File,
+}
+
+fn suffixed(path: &Path, extension: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(extension);
+    name.into()
+}
+
+impl Cursor {
+    fn open(dir: &Path, name: &str, fresh: Position) -> Result<Self> {
+        let path = dir.join(format!("{name}.cursor"));
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(suffixed(&path, ".lock"))?;
+        lock.try_lock().context("cursor already in use")?;
+        let (mut pos, mut unsynced) = match fs::read(&path) {
+            Ok(raw) => (
+                serde_json::from_slice::<Position>(&raw).context("invalid cursor file")?,
+                0,
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => (fresh, 1),
+            Err(error) => return Err(error.into()),
+        };
+        let live_path = suffixed(&path, ".live");
+        if let Some(live) = fs::read(&live_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Position>(&raw).ok())
+            .filter(|live| *live > pos)
+        {
+            (pos, unsynced) = (live, 1);
+        }
+        let live = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(live_path)?;
+        Ok(Self {
+            path,
+            live,
+            pos,
+            unsynced,
+            synced_at: Instant::now(),
+            _lock: lock,
+        })
+    }
+
+    fn advance(&mut self, pos: Position) -> Result<()> {
+        self.pos = pos;
+        let mut line = serde_json::to_vec(&pos)?;
+        line.resize(LIVE_SIZE, b' ');
+        self.live.write_all_at(&line, 0)?;
+        self.unsynced += 1;
+        if self.unsynced >= SYNC_EVERY || self.synced_at.elapsed() >= SYNC_AFTER {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        if self.unsynced == 0 {
+            return Ok(());
+        }
+        let tmp = suffixed(&self.path, ".tmp");
+        let mut file = File::create(&tmp)?;
+        serde_json::to_writer(&mut file, &self.pos)?;
+        file.flush()?;
+        file.sync_all()?;
+        fs::rename(tmp, &self.path)?;
+        File::open(self.path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+        self.unsynced = 0;
+        self.synced_at = Instant::now();
+        Ok(())
+    }
+}
+
+/// Tails the write-ahead log in `dir` for one sink. `name` identifies its cursor, which gates how
+/// long the log keeps delivered segments. The cursor advances after the sink acknowledges, so a
+/// crash replays at most the record in flight (at-least-once; the sinks deduplicate replays).
+pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, sink: Sink) -> Result<()> {
     ensure!(
         !sources.is_empty(),
         "at least one delivery source must be configured"
     );
-    let consumer = crate::kafka::reader(bootstrap, topic, group)?;
+    let mut cursor = Cursor::open(dir, name, Reader::oldest(dir)?)?;
+    let mut reader = Reader::new(dir, cursor.pos);
     let sink_name = sink.name();
-    tracing::info!(topic, group, sink = sink_name, sources = ?sources, "delivery standing by for the partition");
-    let mut next: Option<i64> = None;
-    loop {
-        let delivery = match consumer.recv().await {
-            Ok(message) => message,
-            Err(error) if matches!(error, KafkaError::MessageConsumptionFatal(_)) => {
-                return Err(error.into());
-            }
-            Err(error) => {
-                tracing::warn!(?next, %error, "Kafka fetch failed, retrying");
-                sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        let offset = delivery.offset();
-        if next.is_none() {
-            let committed = consumer
-                .committed(Duration::from_secs(10))?
-                .find_partition(delivery.topic(), delivery.partition())
-                .map(|partition| partition.offset());
-            if let Some(Offset::Offset(committed)) = committed {
-                next = Some(committed);
-            }
-            tracing::info!(offset, ?next, "delivery became active");
+    tracing::info!(sink = sink_name, sources = ?sources, segment = cursor.pos.segment, offset = cursor.pos.offset, "delivery started");
+    let result = tokio::select! {
+        result = deliver(&mut cursor, &mut reader, &sources, &sink) => result,
+        () = terminated() => {
+            tracing::info!("shutdown requested, saving the delivery cursor");
+            Ok(())
         }
-        ensure!(
-            next.is_none_or(|next| offset == next),
-            "stream offset gap: wanted {}, received {offset}",
-            next.unwrap_or_default()
-        );
-        let record: Record =
-            serde_json::from_slice(delivery.payload().context("missing Kafka payload")?)
-                .with_context(|| format!("invalid Kafka record at offset {offset}"))?;
-        ensure!(
-            record.version == 1,
-            "unsupported record version at offset {offset}"
-        );
+    };
+    let _ = cursor.sync();
+    result
+}
+
+async fn deliver(
+    cursor: &mut Cursor,
+    reader: &mut Reader,
+    sources: &BTreeSet<String>,
+    sink: &Sink,
+) -> Result<()> {
+    let sink_name = sink.name();
+    let mut idle = 0_u32;
+    loop {
+        let at = reader.position();
+        let Some(payload) = reader.next()? else {
+            cursor.sync()?;
+            idle = idle.saturating_add(1);
+            sleep(if idle < IDLE_AFTER { POLL } else { IDLE_POLL }).await;
+            continue;
+        };
+        idle = 0;
+        let at = format!("{}:{}", at.segment, at.offset);
+        let record: Record = serde_json::from_slice(&payload)
+            .with_context(|| format!("invalid log record at {at}"))?;
+        ensure!(record.version == 1, "unsupported record version at {at}");
         if sources.contains(&record.source) {
             let producer = record.producer();
             let mut backoff = Duration::from_millis(250);
@@ -259,7 +340,7 @@ pub async fn run(
                     Ok(counts) => {
                         if attempts > 0 {
                             tracing::info!(
-                                offset,
+                                at,
                                 sink = sink_name,
                                 producer,
                                 attempts,
@@ -267,7 +348,7 @@ pub async fn run(
                             );
                         }
                         tracing::debug!(
-                            offset,
+                            at,
                             sink = sink_name,
                             source = %record.source,
                             producer,
@@ -284,7 +365,7 @@ pub async fn run(
                         attempts += 1;
                         let delay = backoff.max(retry_after.unwrap_or_default());
                         tracing::warn!(
-                            offset,
+                            at,
                             sink = sink_name,
                             source = %record.source,
                             producer,
@@ -293,23 +374,19 @@ pub async fn run(
                             ?delay,
                             "delivery failed, retrying"
                         );
+                        cursor.sync()?;
                         sleep(delay).await;
                         backoff = (backoff * 2).min(Duration::from_secs(30));
                     }
                     Err(Failure::Stop(error)) => {
-                        return Err(error.context(format!("delivery stopped at offset {offset} (sink={sink_name}, source={}, producer={producer})", record.source)));
+                        return Err(error.context(format!("delivery stopped at {at} (sink={sink_name}, source={}, producer={producer})", record.source)));
                     }
                 }
             }
         } else {
-            tracing::trace!(offset, source = %record.source, "skipped record for unconfigured source");
+            tracing::trace!(at, source = %record.source, "skipped record for unconfigured source");
         }
-        consumer
-            .commit_message(&delivery, CommitMode::Sync)
-            .with_context(|| {
-                format!("could not checkpoint offset {offset}; another replica may have taken over")
-            })?;
-        next = Some(offset + 1);
+        cursor.advance(reader.position())?;
     }
 }
 
@@ -332,5 +409,64 @@ fn record_producer_supports_existing_envelopes() {
         ))
         .unwrap();
         assert_eq!(record.producer(), expected);
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use crate::wal::scratch;
+
+    fn at(offset: u64) -> Position {
+        Position { segment: 0, offset }
+    }
+
+    #[test]
+    fn a_killed_process_resumes_at_the_last_record_and_a_torn_live_file_falls_back() {
+        let dir = scratch("cursor");
+        let mut cursor = Cursor::open(&dir, "w", at(0)).unwrap();
+        cursor.advance(at(10)).unwrap();
+        cursor.sync().unwrap();
+        for offset in [20, 30, 40] {
+            cursor.advance(at(offset)).unwrap();
+        }
+        assert_eq!(cursor.unsynced, 3, "records between syncs are not fsynced");
+        drop(cursor);
+        let durable: Position =
+            serde_json::from_slice(&fs::read(dir.join("w.cursor")).unwrap()).unwrap();
+        assert_eq!(durable, at(10));
+        assert_eq!(
+            Cursor::open(&dir, "w", at(0)).unwrap().pos,
+            at(40),
+            "a killed process loses nothing"
+        );
+        fs::write(dir.join("w.cursor.live"), b"{\"segment\":0,\"off").unwrap();
+        assert_eq!(
+            Cursor::open(&dir, "w", at(0)).unwrap().pos,
+            at(10),
+            "a torn live file falls back"
+        );
+        fs::write(dir.join("w.cursor.live"), []).unwrap();
+        assert_eq!(Cursor::open(&dir, "w", at(0)).unwrap().pos, at(10));
+    }
+
+    #[test]
+    fn syncs_every_batch_and_refuses_a_second_owner() {
+        let dir = scratch("cursor-batch");
+        let mut cursor = Cursor::open(&dir, "w", at(0)).unwrap();
+        for n in 1..=u64::from(SYNC_EVERY) {
+            cursor.advance(at(n)).unwrap();
+        }
+        assert!(
+            cursor.unsynced <= 1,
+            "checkpointed after a batch of records"
+        );
+        let durable: Position =
+            serde_json::from_slice(&fs::read(dir.join("w.cursor")).unwrap()).unwrap();
+        assert!(durable.offset >= u64::from(SYNC_EVERY) - 1);
+        assert!(
+            Cursor::open(&dir, "w", at(0)).is_err(),
+            "one owner per cursor"
+        );
     }
 }

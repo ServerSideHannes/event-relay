@@ -1,6 +1,6 @@
 mod delivery;
 mod ingest;
-mod kafka;
+mod wal;
 
 use std::env;
 
