@@ -1,8 +1,8 @@
 apiVersion: v2
 name: event-relay
-description: Event collection and delivery through a local write-ahead log
+description: Event collection into a local write-ahead log and delivery through stateless sink workers
 type: application
-version: 0.5.1
+version: 0.6.0
 appVersion: "0.1.0"
 home: https://github.com/ServerSideHannes/event-relay
 sources:

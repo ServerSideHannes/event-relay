@@ -1,0 +1,93 @@
+{{- if .Values.workers }}
+{{- $podSecurity := dict "runAsNonRoot" true "runAsUser" 65532 "runAsGroup" 65532 "seccompProfile" (dict "type" "RuntimeDefault") }}
+{{- $containerSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-worker
+  labels:
+    {{- include "event-relay.labels" (dict "root" $ "component" "worker") | nindent 4 }}
+spec:
+  selector:
+    {{- include "event-relay.selectorLabels" (dict "root" $ "component" "worker") | nindent 4 }}
+  ports:
+    {{- range $sink, $_ := .Values.workers }}
+    - name: {{ $sink }}
+      port: {{ include "event-relay.workerPort" $sink }}
+      targetPort: {{ $sink }}
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-worker
+  labels:
+    {{- include "event-relay.labels" (dict "root" $ "component" "worker") | nindent 4 }}
+spec:
+  replicas: {{ .Values.workerReplicas }}
+  selector:
+    matchLabels:
+      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "worker") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "event-relay.selectorLabels" (dict "root" $ "component" "worker") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        {{- toYaml $podSecurity | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "event-relay.selectorLabels" (dict "root" $ "component" "worker") | nindent 14 }}
+      {{- $init := list }}
+      {{- range $sink, $_ := .Values.workers }}
+      {{- $init = concat $init (get $.Values.workerInitContainers $sink | default list) }}
+      {{- end }}
+      {{- with $init }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        {{- range $sink, $secret := .Values.workers }}
+        - name: {{ $sink }}
+          image: {{ $.Values.image | quote }}
+          args: [worker, {{ $sink | quote }}]
+          securityContext:
+            {{- toYaml $containerSecurity | nindent 12 }}
+          resources:
+            {{- toYaml $.Values.resources | nindent 12 }}
+          envFrom:
+            {{- with get $.Values.workerConfigMaps $sink }}
+            - configMapRef:
+                name: {{ . | quote }}
+            {{- end }}
+            - secretRef:
+                name: {{ required (printf "%s needs a configuration Secret name" $sink) $secret | quote }}
+          env:
+            - name: ANALYTICS_BIND
+              value: {{ printf "0.0.0.0:%d" (int (include "event-relay.workerPort" $sink)) | quote }}
+            {{- with $.Values.logLevel }}
+            - name: RUST_LOG
+              value: {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: {{ $sink }}
+              containerPort: {{ include "event-relay.workerPort" $sink }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: {{ $sink }}
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: {{ $sink }}
+        {{- end }}
+{{- end }}

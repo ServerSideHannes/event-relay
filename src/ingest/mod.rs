@@ -1,6 +1,6 @@
 mod http;
 
-use std::{env, path::Path, sync::Arc, time::Duration};
+use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -16,7 +16,7 @@ use tower_http::{cors::CorsLayer, decompression::RequestDecompressionLayer, trac
 
 use self::http::State;
 pub(super) use self::http::{Source, valid_producer};
-use crate::wal::Wal;
+use crate::{delivery, wal::Wal};
 
 pub(super) const SDK_SHA256: &str =
     "33670bcad77d418de3f6d702e0d0f4e85a5c2cf0cfe0200347e9385d51ac8eb3";
@@ -39,19 +39,22 @@ pub(super) async fn serve() -> Result<()> {
         .split_whitespace()
         .map(str::parse)
         .collect::<Result<Vec<HeaderValue>, _>>()?;
+    let wal_dir = PathBuf::from(env::var("ANALYTICS_WAL_DIR")?);
+    let sinks: Vec<String> = env::var("ANALYTICS_DELIVERY_SINKS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let mut forwarding = delivery::forward(&wal_dir, &sinks)?;
     let wal = Wal::open(
-        Path::new(&env::var("ANALYTICS_WAL_DIR")?),
+        &wal_dir,
         env::var("ANALYTICS_WAL_MAX_BYTES")
             .ok()
             .map(|value| value.parse())
             .transpose()
             .context("invalid ANALYTICS_WAL_MAX_BYTES")?
             .unwrap_or(DEFAULT_WAL_MAX_BYTES),
-        env::var("ANALYTICS_WAL_CONSUMERS")
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect(),
+        sinks.clone(),
         !env::var("ANALYTICS_WAL_SYNC").is_ok_and(|value| value == "false"),
     )?;
     let trusted_proxies = env::var("ANALYTICS_TRUSTED_PROXIES")
@@ -81,6 +84,10 @@ pub(super) async fn serve() -> Result<()> {
     )
     .with_graceful_shutdown(shutdown())
     .await?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while forwarding.join_next().await.is_some() {}
+    })
+    .await;
     tracing::info!("ingest shut down");
     Ok(())
 }

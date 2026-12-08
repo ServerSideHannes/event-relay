@@ -13,6 +13,10 @@
       "type": "integer",
       "minimum": 1
     },
+    "workerReplicas": {
+      "type": "integer",
+      "minimum": 1
+    },
     "wal": {
       "type": "object",
       "properties": {

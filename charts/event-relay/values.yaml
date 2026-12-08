@@ -3,6 +3,7 @@ image: ghcr.io/serversidehannes/event-relay:edge@sha256:fdd1726b878cbcbbce8d8da8
 logLevel: ""
 
 replicas: 2
+workerReplicas: 2
 
 wal:
   size: 10Gi

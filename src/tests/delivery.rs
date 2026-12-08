@@ -25,7 +25,12 @@ use tokio::{
 };
 
 use crate::{
-    delivery::{self, Event, Sink, clickhouse::ClickHouse, mixpanel::Mixpanel},
+    delivery::{
+        self, Event, Sink,
+        clickhouse::ClickHouse,
+        mixpanel::Mixpanel,
+        remote::{self, Remote, Worker},
+    },
     wal::{Position, Reader, Wal},
 };
 
@@ -121,9 +126,7 @@ async fn sql(url: &str, query: &str) -> Result<String> {
 
 fn prepare(dir: &Path, name: &str, sink: Sink) -> JoinHandle<Result<()>> {
     let (dir, name) = (dir.to_owned(), name.to_owned());
-    tokio::spawn(async move {
-        delivery::run(&dir, &name, ["app".into(), "website".into()].into(), sink).await
-    })
+    tokio::spawn(async move { delivery::run(&dir, &name, &sink).await })
 }
 
 /// How many records the named worker has durably checkpointed past.
@@ -320,6 +323,128 @@ async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Resul
     delivered.sort();
     delivered.dedup();
     assert_eq!(delivered.len(), 7, "all seven events are distinct");
+    Ok(())
+}
+
+async fn mock_mixpanel(mode: u8) -> Result<(Arc<Mock>, String, JoinHandle<()>)> {
+    let state = Arc::new(Mock {
+        clickhouse: String::new(),
+        lost_insert_response: AtomicBool::new(false),
+        rejected_insert: AtomicU16::new(0),
+        mixpanel_mode: AtomicU8::new(mode),
+        requests: Mutex::new(Vec::new()),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let app = Router::new()
+        .route("/{route}", post(mixpanel))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Ok((state, url, server))
+}
+
+fn mixpanel_sink(url: &str) -> Result<Sink> {
+    Ok(Sink::Mixpanel(Mixpanel::new(
+        url,
+        "local-remote".into(),
+        "local-token".into(),
+        ("api".into(), "test".into()),
+        "organizationId".into(),
+    )?))
+}
+
+fn serve_worker(listener: TcpListener, sink: Sink) -> JoinHandle<()> {
+    let worker = Arc::new(Worker::new(["app".into()].into(), sink));
+    tokio::spawn(async move { axum::serve(listener, remote::router(worker)).await.unwrap() })
+}
+
+fn imported(state: &Mock) -> usize {
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(route, _)| route == "import")
+        .flat_map(|(_, body)| body.as_array().unwrap().clone())
+        .count()
+}
+
+/// Ingest owns the log and cursor; the worker is stateless. A worker that is down only delays
+/// delivery: ingest retries from the same cursor and nothing is lost or acknowledged early.
+#[tokio::test]
+async fn ingest_rides_out_a_worker_restart_and_the_worker_skips_other_sources() -> Result<()> {
+    let (mix, mix_url, mix_server) = mock_mixpanel(2).await?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let address = reserved.local_addr()?;
+    drop(reserved);
+    let dir = crate::wal::scratch("remote-restart");
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()], true)?;
+    let track =
+        |id: &str| json!({"type":"track","event":"[test]remote","userId":"u","messageId":id});
+    for id in ["r1", "r2"] {
+        append(&log, "app", vec![track(id)]).await?;
+    }
+    append(&log, "other", vec![track("skipped")]).await?;
+    let forwarder = prepare(
+        &dir,
+        "mixpanel",
+        Sink::Remote(Remote::new("mixpanel", &format!("http://{address}"))?),
+    );
+
+    sleep(Duration::from_millis(700)).await;
+    assert!(
+        !forwarder.is_finished(),
+        "an unreachable worker is retried, not fatal"
+    );
+    assert!(
+        next(&dir, "mixpanel").is_none_or(|count| count == 0),
+        "nothing is acknowledged while the worker is down"
+    );
+
+    let worker = serve_worker(TcpListener::bind(address).await?, mixpanel_sink(&mix_url)?);
+    wait(&dir, "mixpanel", 3).await?;
+    assert_eq!(
+        imported(&mix),
+        2,
+        "the other source's record was skipped, not sent on"
+    );
+    forwarder.abort();
+    worker.abort();
+    mix_server.abort();
+    Ok(())
+}
+
+/// A batch the sink rejects for good comes back as a 422 and stops that sink's delivery without
+/// moving its cursor.
+#[tokio::test]
+async fn a_batch_the_sink_rejects_stops_forwarding_at_its_cursor() -> Result<()> {
+    let (_mix, mix_url, mix_server) = mock_mixpanel(1).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let worker = serve_worker(listener, mixpanel_sink(&mix_url)?);
+    let dir = crate::wal::scratch("remote-rejected");
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()], true)?;
+    append(
+        &log,
+        "app",
+        vec![json!({"type":"track","event":"[test]bad","userId":"u","messageId":"b1"})],
+    )
+    .await?;
+    let forwarder = prepare(
+        &dir,
+        "mixpanel",
+        Sink::Remote(Remote::new("mixpanel", &format!("http://{address}"))?),
+    );
+    let error = timeout(Duration::from_secs(10), forwarder)
+        .await??
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("422"), "{error:#}");
+    assert!(
+        next(&dir, "mixpanel").is_none_or(|count| count == 0),
+        "the rejected record is not acknowledged"
+    );
+    worker.abort();
+    mix_server.abort();
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 pub(crate) mod clickhouse;
 pub(crate) mod mixpanel;
+pub(crate) mod remote;
 
 use std::{
     collections::BTreeSet,
@@ -13,11 +14,11 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::time::sleep;
+use tokio::{task::JoinSet, time::sleep};
 
-use self::{clickhouse::ClickHouse, mixpanel::Mixpanel};
+use self::{clickhouse::ClickHouse, mixpanel::Mixpanel, remote::Remote};
 use crate::{
     ingest::valid_producer,
     wal::{Position, Reader},
@@ -25,8 +26,8 @@ use crate::{
 
 pub type Event = Map<String, Value>;
 
-#[derive(Deserialize)]
-struct Record {
+#[derive(Deserialize, Serialize)]
+pub struct Record {
     version: u8,
     source: String,
     producer: Option<String>,
@@ -45,9 +46,10 @@ impl Record {
 pub enum Sink {
     ClickHouse(ClickHouse),
     Mixpanel(Mixpanel),
+    Remote(Remote),
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct DeliveryCounts {
     pub written: usize,
     pub bot_filtered: usize,
@@ -56,21 +58,23 @@ pub(super) struct DeliveryCounts {
 }
 
 impl Sink {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         match self {
             Self::ClickHouse(_) => "clickhouse",
             Self::Mixpanel(_) => "mixpanel",
+            Self::Remote(remote) => &remote.name,
         }
     }
 
-    async fn deliver(&self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
+    async fn deliver(&self, record: &Record) -> DeliveryResult<DeliveryCounts> {
         match self {
             Self::ClickHouse(sink) => Ok(DeliveryCounts {
-                written: events.len(),
-                unmapped_fields: sink.deliver(events).await?,
+                written: record.events.len(),
+                unmapped_fields: sink.deliver(&record.events).await?,
                 ..DeliveryCounts::default()
             }),
-            Self::Mixpanel(sink) => sink.deliver(events).await,
+            Self::Mixpanel(sink) => sink.deliver(&record.events).await,
+            Self::Remote(remote) => remote.deliver(record).await,
         }
     }
 }
@@ -163,24 +167,49 @@ fn clickhouse_exception_code(response: &Response) -> Option<u32> {
         .ok()
 }
 
-pub async fn from_env(kind: &str) -> Result<()> {
-    let source_list = env::var("ANALYTICS_DELIVERY_SOURCES")?;
-    let sources = source_list.split_whitespace().map(str::to_owned).collect();
-    let sink = match kind {
+fn sink_from_env(kind: &str) -> Result<Sink> {
+    Ok(match kind {
         "clickhouse" => Sink::ClickHouse(ClickHouse::from_env()?.with_string_column_prefixes(
             &env::var("ANALYTICS_CLICKHOUSE_STRING_COLUMN_PREFIXES").unwrap_or_default(),
         )?),
         "clickhouse-json" => Sink::ClickHouse(ClickHouse::from_env()?.with_json_payload()),
         "mixpanel" => Sink::Mixpanel(Mixpanel::from_env()?),
-        _ => bail!("expected deliver clickhouse-json, clickhouse, or mixpanel"),
-    };
-    run(
-        Path::new(&env::var("ANALYTICS_WAL_DIR")?),
-        kind,
-        sources,
-        sink,
-    )
-    .await
+        _ => bail!("expected clickhouse-json, clickhouse, or mixpanel"),
+    })
+}
+
+pub use self::remote::serve as worker;
+
+const RESTART_AFTER: Duration = Duration::from_secs(30);
+
+/// Starts one task per sink that forwards the log to that sink's worker, each with its own cursor
+/// and retry loop, so one sink's outage never holds back another. A rejected batch is logged and
+/// retried from the cursor after a pause: it never stops ingest. The tasks end on SIGTERM.
+pub fn forward(dir: &Path, kinds: &[String]) -> Result<JoinSet<()>> {
+    ensure!(
+        kinds.iter().collect::<BTreeSet<_>>().len() == kinds.len(),
+        "a sink may be listed only once"
+    );
+    let mut tasks = JoinSet::new();
+    for kind in kinds {
+        let sink = Sink::Remote(Remote::from_env(kind)?);
+        let (dir, kind) = (dir.to_owned(), kind.clone());
+        tasks.spawn(async move {
+            loop {
+                match run(&dir, &kind, &sink).await {
+                    Ok(()) => return,
+                    Err(error) => {
+                        tracing::error!(sink = %kind, error = format!("{error:#}"), "delivery stopped; restarting from its cursor");
+                        tokio::select! {
+                            () = sleep(RESTART_AFTER) => {}
+                            () = terminated() => return,
+                        }
+                    }
+                }
+            }
+        });
+    }
+    Ok(tasks)
 }
 
 async fn terminated() {
@@ -290,17 +319,18 @@ impl Cursor {
 /// Tails the write-ahead log in `dir` for one sink. `name` identifies its cursor, which gates how
 /// long the log keeps delivered segments. The cursor advances after the sink acknowledges, so a
 /// crash replays at most the record in flight (at-least-once; the sinks deduplicate replays).
-pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, sink: Sink) -> Result<()> {
-    ensure!(
-        !sources.is_empty(),
-        "at least one delivery source must be configured"
-    );
+pub async fn run(dir: &Path, name: &str, sink: &Sink) -> Result<()> {
     let mut cursor = Cursor::open(dir, name, Reader::oldest(dir)?)?;
     let mut reader = Reader::new(dir, cursor.pos);
     let sink_name = sink.name();
-    tracing::info!(sink = sink_name, sources = ?sources, segment = cursor.pos.segment, offset = cursor.pos.offset, "delivery started");
+    tracing::info!(
+        sink = sink_name,
+        segment = cursor.pos.segment,
+        offset = cursor.pos.offset,
+        "delivery started"
+    );
     let result = tokio::select! {
-        result = deliver(&mut cursor, &mut reader, &sources, &sink) => result,
+        result = deliver(&mut cursor, &mut reader, sink) => result,
         () = terminated() => {
             tracing::info!("shutdown requested, saving the delivery cursor");
             Ok(())
@@ -310,12 +340,7 @@ pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, sink: Sink) 
     result
 }
 
-async fn deliver(
-    cursor: &mut Cursor,
-    reader: &mut Reader,
-    sources: &BTreeSet<String>,
-    sink: &Sink,
-) -> Result<()> {
+async fn deliver(cursor: &mut Cursor, reader: &mut Reader, sink: &Sink) -> Result<()> {
     let sink_name = sink.name();
     let mut idle = 0_u32;
     loop {
@@ -331,60 +356,56 @@ async fn deliver(
         let record: Record = serde_json::from_slice(&payload)
             .with_context(|| format!("invalid log record at {at}"))?;
         ensure!(record.version == 1, "unsupported record version at {at}");
-        if sources.contains(&record.source) {
-            let producer = record.producer();
-            let mut backoff = Duration::from_millis(250);
-            let mut attempts = 0u32;
-            loop {
-                match sink.deliver(&record.events).await {
-                    Ok(counts) => {
-                        if attempts > 0 {
-                            tracing::info!(
-                                at,
-                                sink = sink_name,
-                                producer,
-                                attempts,
-                                "delivery recovered"
-                            );
-                        }
-                        tracing::debug!(
+        let producer = record.producer();
+        let mut backoff = Duration::from_millis(250);
+        let mut attempts = 0u32;
+        loop {
+            match sink.deliver(&record).await {
+                Ok(counts) => {
+                    if attempts > 0 {
+                        tracing::info!(
                             at,
                             sink = sink_name,
-                            source = %record.source,
-                            producer,
-                            processed = record.events.len(),
-                            written = counts.written,
-                            bot_filtered = counts.bot_filtered,
-                            profile_updates = counts.profile_updates,
-                            unmapped_fields = counts.unmapped_fields,
-                            "delivered"
-                        );
-                        break;
-                    }
-                    Err(Failure::Retry(reason, retry_after)) => {
-                        attempts += 1;
-                        let delay = backoff.max(retry_after.unwrap_or_default());
-                        tracing::warn!(
-                            at,
-                            sink = sink_name,
-                            source = %record.source,
                             producer,
                             attempts,
-                            reason,
-                            ?delay,
-                            "delivery failed, retrying"
+                            "delivery recovered"
                         );
-                        cursor.sync()?;
-                        sleep(delay).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
                     }
-                    Err(Failure::Stop(error)) => {
-                        return Err(error.context(format!("delivery stopped at {at} (sink={sink_name}, source={}, producer={producer})", record.source)));
-                    }
+                    tracing::debug!(
+                        at,
+                        sink = sink_name,
+                        source = %record.source,
+                        producer,
+                        processed = record.events.len(),
+                        written = counts.written,
+                        bot_filtered = counts.bot_filtered,
+                        profile_updates = counts.profile_updates,
+                        unmapped_fields = counts.unmapped_fields,
+                        "delivered"
+                    );
+                    break;
+                }
+                Err(Failure::Retry(reason, retry_after)) => {
+                    attempts += 1;
+                    let delay = backoff.max(retry_after.unwrap_or_default());
+                    tracing::warn!(
+                        at,
+                        sink = sink_name,
+                        source = %record.source,
+                        producer,
+                        attempts,
+                        reason,
+                        ?delay,
+                        "delivery failed, retrying"
+                    );
+                    cursor.sync()?;
+                    sleep(delay).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+                Err(Failure::Stop(error)) => {
+                    return Err(error.context(format!("delivery stopped at {at} (sink={sink_name}, source={}, producer={producer})", record.source)));
                 }
             }
-        } else {
-            tracing::trace!(at, source = %record.source, "skipped record for unconfigured source");
         }
         cursor.advance(reader.position())?;
     }

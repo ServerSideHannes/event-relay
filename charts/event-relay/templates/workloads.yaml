@@ -61,14 +61,6 @@ spec:
           labelSelector:
             matchLabels:
               {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 14 }}
-      {{- $init := list }}
-      {{- range $sink, $_ := .Values.workers }}
-      {{- $init = concat $init (get $.Values.workerInitContainers $sink | default list) }}
-      {{- end }}
-      {{- with $init }}
-      initContainers:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
       containers:
         - name: event-relay
           image: {{ .Values.image | quote }}
@@ -90,8 +82,12 @@ spec:
               value: {{ .Values.wal.maxBytes | quote }}
             - name: ANALYTICS_WAL_SYNC
               value: {{ .Values.wal.sync | quote }}
-            - name: ANALYTICS_WAL_CONSUMERS
+            - name: ANALYTICS_DELIVERY_SINKS
               value: {{ keys .Values.workers | sortAlpha | join " " | quote }}
+            {{- range $sink, $_ := .Values.workers }}
+            - name: ANALYTICS_{{ $sink | upper | replace "-" "_" }}_WORKER_URL
+              value: {{ printf "http://%s-worker:%d" $.Release.Name (int (include "event-relay.workerPort" $sink)) | quote }}
+            {{- end }}
             {{- with .Values.logLevel }}
             - name: RUST_LOG
               value: {{ . | quote }}
@@ -119,32 +115,6 @@ spec:
           volumeMounts:
             - name: wal
               mountPath: {{ $walDir }}
-        {{- range $sink, $secret := .Values.workers }}
-        - name: {{ $sink }}
-          image: {{ $.Values.image | quote }}
-          securityContext:
-            {{- toYaml $containerSecurity | nindent 12 }}
-          resources:
-            {{- toYaml $.Values.resources | nindent 12 }}
-          envFrom:
-            {{- with get $.Values.workerConfigMaps $sink }}
-            - configMapRef:
-                name: {{ . | quote }}
-            {{- end }}
-            - secretRef:
-                name: {{ required (printf "%s needs a configuration Secret name" $sink) $secret | quote }}
-          env:
-            - name: ANALYTICS_WAL_DIR
-              value: {{ $walDir | quote }}
-            {{- with $.Values.logLevel }}
-            - name: RUST_LOG
-              value: {{ . | quote }}
-            {{- end }}
-          args: [deliver, {{ $sink | quote }}]
-          volumeMounts:
-            - name: wal
-              mountPath: {{ $walDir }}
-        {{- end }}
   volumeClaimTemplates:
     - apiVersion: v1
       kind: PersistentVolumeClaim

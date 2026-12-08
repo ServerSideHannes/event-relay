@@ -29,15 +29,21 @@ count() { grep -cE "$1" || true; }
 none=$(render)
 check "no workers: one StatefulSet" "1" "$(count '^kind: StatefulSet' <<<"$none")"
 check "no workers: only the ingest container" "1" "$(count '^        - name: (event-relay|clickhouse|mixpanel)$' <<<"$none")"
-check "no workers: no log consumers" "1" "$(count 'ANALYTICS_WAL_CONSUMERS' <<<"$none")"
+check "no workers: no worker Deployment or Service" "0" "$(count '^kind: Deployment|-worker$' <<<"$none")"
+check "no workers: no delivery sinks" "1" "$(count 'ANALYTICS_DELIVERY_SINKS' <<<"$none")"
 
 out=$(render "${workers[@]}")
-check "every pod runs ingest and every sink" "1" "$(count '^kind: StatefulSet' <<<"$out")"
-check "a container per sink plus ingest" "3" "$(count '^        - name: (event-relay|clickhouse|mixpanel)$' <<<"$out")"
-check "two independent pods by default" "1" "$(count '^  replicas: 2$' <<<"$out")"
+check "ingest is a StatefulSet and workers a Deployment" "2" "$(count '^kind: (StatefulSet|Deployment)$' <<<"$out")"
+check "ingest and one container per sink" "3" "$(count '^        - name: (event-relay|clickhouse|mixpanel)$' <<<"$out")"
+check "workers run the worker command" "1" "$(count 'args: \[worker, "mixpanel"\]' <<<"$out")"
+check "workers default to two replicas" "2" "$(count '^  replicas: 2$' <<<"$out")"
+check "worker replicas override" "1" "$(count '^  replicas: 4$' <<<"$(render "${workers[@]}" --set workerReplicas=4)")"
+check "ingest finds each worker by service port" "2" "$(count 'value: "http://r-worker:305[13]"' <<<"$out")"
+check "one worker Service exposes both sinks" "2" "$(count '^      port: 305[13]$' <<<"$out")"
+check "two ingest pods by default" "1" "$(count '^  replicas: 2$' <<<"$(render)")"
 check "pods start and fail independently" "1" "$(count 'podManagementPolicy: Parallel' <<<"$out")"
 check "ingest drains before stopping" "1" "$(count 'command: \[sleep, "5"\]' <<<"$out")"
-check "pods spread over nodes" "1" "$(count 'topologyKey: kubernetes.io/hostname' <<<"$out")"
+check "pods spread over nodes" "2" "$(count 'topologyKey: kubernetes.io/hostname' <<<"$out")"
 check "one pod may be disrupted at a time" "1" "$(count '^  maxUnavailable: 1$' <<<"$out")"
 single=$(render --set replicas=1)
 check "no disruption budget for one pod" "0" "$(count 'kind: PodDisruptionBudget' <<<"$single")"
@@ -45,9 +51,9 @@ check "replicas override" "1" "$(count '^  replicas: 5$' <<<"$(render --set repl
 check "each pod gets its own volume" "1" "$(count '^  volumeClaimTemplates:' <<<"$out")"
 check "claim template is fully specified, so Argo CD sees no drift" "2" "$(count '^    - apiVersion: v1$|^      kind: PersistentVolumeClaim$' <<<"$out")"
 check "no standalone volume claim" "0" "$(count '^kind: PersistentVolumeClaim' <<<"$out")"
-check "every container mounts the log volume" "3" "$(count 'mountPath: /var/lib/event-relay' <<<"$out")"
+check "only ingest mounts the log volume" "1" "$(count 'mountPath: /var/lib/event-relay' <<<"$out")"
 check "ingest gates log cleanup on both sinks" "1" "$(count 'value: "clickhouse mixpanel"' <<<"$out")"
-check "worker secrets are mounted" "2" "$(count 'name: "(ch|mp)-secret"' <<<"$out")"
+check "sink secrets are mounted in the workers only" "2" "$(count 'name: "(ch|mp)-secret"' <<<"$out")"
 check "no Kafka settings remain" "0" "$(grep -ci kafka <<<"$out" || true)"
 check "volumes survive uninstall and scale-down" "2" "$(count 'when(Deleted|Scaled): Retain' <<<"$out")"
 
@@ -69,10 +75,11 @@ check_rejected "unsupported worker" --set-string workers.bogus=x
 check_rejected "non-string worker secret" --set workers.clickhouse=true
 check_rejected "non-numeric log size limit" --set-string wal.maxBytes=lots
 check_rejected "zero replicas" --set replicas=0
+check_rejected "zero worker replicas" --set workerReplicas=0
 check_rejected "unknown sync mode" --set-string wal.sync=maybe
 
 labels=$(render "${workers[@]}" --set-string ingress.host=x.example)
-check "recommended labels on every resource" "5" "$(count 'helm.sh/chart: event-relay-' <<<"$labels")"
+check "recommended labels on every resource" "7" "$(count 'helm.sh/chart: event-relay-' <<<"$labels")"
 check "pod templates carry no chart version" "0" "$(awk '/^  template:/{t=1} /^    spec:/{t=0} t' <<<"$labels" | count 'helm.sh/chart')"
 
 exit $fail
