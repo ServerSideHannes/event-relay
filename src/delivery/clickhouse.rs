@@ -105,10 +105,7 @@ impl ClickHouse {
             serde_json::to_writer(&mut body, row).context("could not encode warehouse row")?;
             body.push(b'\n');
         }
-        let sql = format!(
-            "INSERT INTO `{}`.`{}` FORMAT JSONEachRow",
-            self.database, self.table
-        );
+        let sql = format!("INSERT INTO `{}`.`{}` FORMAT JSONEachRow", self.database, self.table);
         command(
             self.request()
                 .query(&[
@@ -124,10 +121,7 @@ impl ClickHouse {
     }
 
     fn request(&self) -> RequestBuilder {
-        let request = self
-            .client
-            .post(self.url.clone())
-            .query(&[("wait_end_of_query", "1")]);
+        let request = self.client.post(self.url.clone()).query(&[("wait_end_of_query", "1")]);
         if let Some((user, password)) = &self.auth {
             request.basic_auth(user, Some(password))
         } else {
@@ -136,32 +130,22 @@ impl ClickHouse {
     }
 
     fn manages(&self, name: &str) -> bool {
-        self.string_column_prefixes
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        self.string_column_prefixes.iter().any(|prefix| name.starts_with(prefix))
     }
 
     async fn prepare_rows(&self, rows: &mut [Event]) -> DeliveryResult<usize> {
         let mut cache = self.columns.lock().await;
-        if cache
-            .as_ref()
-            .is_none_or(|schema| schema.checked_at.elapsed() >= SCHEMA_REFRESH)
-        {
+        if cache.as_ref().is_none_or(|schema| schema.checked_at.elapsed() >= SCHEMA_REFRESH) {
             let columns = self.load_columns().await?;
             if columns.is_empty() {
-                return Err(
-                    anyhow::anyhow!("ClickHouse destination has no visible columns").into(),
-                );
+                return Err(anyhow::anyhow!("ClickHouse destination has no visible columns").into());
             }
-            *cache = Some(Schema {
-                columns,
-                checked_at: Instant::now(),
-            });
+            *cache = Some(Schema { columns, checked_at: Instant::now() });
         }
         let known = &mut cache.as_mut().unwrap().columns;
         if !known.get(UNMAPPED).is_some_and(|kind| kind == "String") {
             return Err(
-                anyhow::anyhow!("ClickHouse fallback requires _unmapped_data String").into(),
+                anyhow::anyhow!("ClickHouse fallback requires _unmapped_data String").into()
             );
         }
 
@@ -190,11 +174,7 @@ impl ClickHouse {
                 let sql = format!("ALTER TABLE `{}`.`{}` {changes}", self.database, self.table);
                 command(self.request().query(&[("alter_sync", "2")]).body(sql)).await?;
                 tracing::info!(table = %self.table, columns = ?additions, "added ClickHouse String columns");
-                known.extend(
-                    additions
-                        .into_iter()
-                        .map(|name| (name.into(), "String".into())),
-                );
+                known.extend(additions.into_iter().map(|name| (name.into(), "String".into())));
             }
         }
         let mut total = 0;
@@ -208,10 +188,7 @@ impl ClickHouse {
         let sql = "SELECT name, type FROM system.columns WHERE database = {db:String} AND table = {tbl:String} FORMAT JSONEachRow";
         let response = body(
             self.request()
-                .query(&[
-                    ("param_db", self.database.as_str()),
-                    ("param_tbl", self.table.as_str()),
-                ])
+                .query(&[("param_db", self.database.as_str()), ("param_tbl", self.table.as_str())])
                 .body(sql),
         )
         .await?;
@@ -227,9 +204,7 @@ fn preserve_unmapped(row: &mut Event, columns: &BTreeMap<String, String>) -> Res
     let mut unmapped = Event::new();
     for (name, mut value) in std::mem::take(row) {
         if !matches!(name.as_str(), UNMAPPED | UNMAPPED_COUNT)
-            && columns
-                .get(&name)
-                .is_some_and(|kind| coerce(kind, &mut value))
+            && columns.get(&name).is_some_and(|kind| coerce(kind, &mut value))
         {
             row.insert(name, value);
         } else {
@@ -245,14 +220,8 @@ fn preserve_unmapped(row: &mut Event, columns: &BTreeMap<String, String>) -> Res
     }
     let count = unmapped.len();
     if count > 0 {
-        row.insert(
-            UNMAPPED.into(),
-            Value::String(serde_json::to_string(&unmapped)?),
-        );
-        if columns
-            .get(UNMAPPED_COUNT)
-            .is_some_and(|kind| kind == "Int64")
-        {
+        row.insert(UNMAPPED.into(), Value::String(serde_json::to_string(&unmapped)?));
+        if columns.get(UNMAPPED_COUNT).is_some_and(|kind| kind == "Int64") {
             row.insert(UNMAPPED_COUNT.into(), Value::from(count));
         }
     }
@@ -260,17 +229,13 @@ fn preserve_unmapped(row: &mut Event, columns: &BTreeMap<String, String>) -> Res
 }
 
 fn coerce(kind: &str, value: &mut Value) -> bool {
-    let kind = kind
-        .strip_prefix("Nullable(")
-        .and_then(|kind| kind.strip_suffix(')'))
-        .unwrap_or(kind);
+    let kind =
+        kind.strip_prefix("Nullable(").and_then(|kind| kind.strip_suffix(')')).unwrap_or(kind);
     match kind {
         "String" => return value.is_string(),
         "Float32" | "Float64" => {
             return value.is_number()
-                || value
-                    .as_str()
-                    .is_some_and(|s| s.parse::<f64>().is_ok_and(f64::is_finite));
+                || value.as_str().is_some_and(|s| s.parse::<f64>().is_ok_and(f64::is_finite));
         }
         "Bool" => return value.is_boolean() || value.as_u64().is_some_and(|n| n <= 1),
         _ => {}
@@ -318,27 +283,19 @@ fn coerce(kind: &str, value: &mut Value) -> bool {
 fn column_identifier(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
 async fn body(request: RequestBuilder) -> DeliveryResult<Bytes> {
     let response = accepted(request).await?;
-    if response
-        .headers()
-        .contains_key("x-clickhouse-exception-code")
-    {
+    if response.headers().contains_key("x-clickhouse-exception-code") {
         tracing::warn!(
             code = ?clickhouse_exception_code(&response),
             "ClickHouse returned an exception"
         );
         return Err(Failure::Retry("ClickHouse returned an exception", None));
     }
-    response
-        .bytes()
-        .await
-        .map_err(|_| Failure::Retry("ClickHouse response lost", None))
+    response.bytes().await.map_err(|_| Failure::Retry("ClickHouse response lost", None))
 }
 
 async fn command(request: RequestBuilder) -> DeliveryResult<()> {
@@ -354,16 +311,9 @@ fn row(event: &Event) -> Result<Event> {
         text(event, "messageId").is_some() && text(event, "timestamp").is_some(),
         "missing warehouse identity"
     );
-    let mut context = event
-        .get("context")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut properties = event
-        .get("properties")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let mut context = event.get("context").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut properties =
+        event.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
     if kind == "group" {
         if let Some(traits) = event.get("traits") {
             context.insert("group".into(), traits.clone());
@@ -411,11 +361,7 @@ fn flatten(prefix: &str, event: &Event, output: &mut Event) -> Result<()> {
             continue;
         }
         let name = snake(key);
-        let key = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}_{name}")
-        };
+        let key = if prefix.is_empty() { name } else { format!("{prefix}_{name}") };
         if let Value::Object(nested) = value {
             flatten(&key, nested, output)?;
         } else {
@@ -440,11 +386,7 @@ fn snake(key: &str) -> String {
         if ch.is_ascii_uppercase() && letter {
             result.push('_');
         }
-        result.push(if ch == ' ' {
-            '_'
-        } else {
-            ch.to_ascii_lowercase()
-        });
+        result.push(if ch == ' ' { '_' } else { ch.to_ascii_lowercase() });
         letter = ch.is_ascii_alphabetic();
     }
     result

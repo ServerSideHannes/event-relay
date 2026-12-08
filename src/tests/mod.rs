@@ -61,22 +61,14 @@ async fn ingest_contract() -> Result<()> {
         vec![],
     );
     tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .unwrap();
+        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+            .unwrap();
     });
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(12)).build()?;
     let ready = || client.get(format!("{endpoint}/ready"));
     let send = |kind: &str, key: &str, body: Value| {
-        client
-            .post(format!("{endpoint}/api/s/{kind}"))
-            .header("x-write-key", key)
-            .json(&body)
+        client.post(format!("{endpoint}/api/s/{kind}")).header("x-write-key", key).json(&body)
     };
     let batch = |payload: Value| {
         client
@@ -94,21 +86,13 @@ async fn ingest_contract() -> Result<()> {
         .send()
         .await?;
     assert_eq!(preflight.status(), StatusCode::OK);
-    assert_eq!(
-        preflight.headers()["access-control-allow-origin"],
-        "https://example.test"
-    );
+    assert_eq!(preflight.headers()["access-control-allow-origin"], "https://example.test");
     let sdk = client.get(format!("{endpoint}/p.js")).send().await?;
     assert_eq!(sdk.headers()["content-type"], "application/javascript");
     let etag = sdk.headers()["etag"].clone();
     assert_eq!(sdk.bytes().await?, script);
     assert_eq!(
-        status(
-            client
-                .get(format!("{endpoint}/p.js"))
-                .header("if-none-match", etag)
-        )
-        .await?,
+        status(client.get(format!("{endpoint}/p.js")).header("if-none-match", etag)).await?,
         StatusCode::NOT_MODIFIED
     );
 
@@ -121,10 +105,8 @@ async fn ingest_contract() -> Result<()> {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        status(batch(
-            json!({"batch":[{"type":"track","event":"not accepted"},{"type":"bad"}]})
-        ))
-        .await?,
+        status(batch(json!({"batch":[{"type":"track","event":"not accepted"},{"type":"bad"}]})))
+            .await?,
         StatusCode::BAD_REQUEST
     );
     let too_large = json!({"event": "too large", "properties":{"blob":"o".repeat(MAX_BODY_BYTES)}});
@@ -191,37 +173,24 @@ async fn ingest_contract() -> Result<()> {
         })
     );
     assert_eq!(before[0]["events"][0]["anonymousId"], "org");
-    assert_eq!(
-        before[0]["events"][0]["properties"]["filters"]["countries"],
-        json!(["DK", "SE"])
-    );
+    assert_eq!(before[0]["events"][0]["properties"]["filters"]["countries"], json!(["DK", "SE"]));
     let event = &before[0]["events"][0];
     let stamp = |name: &str| DateTime::parse_from_rfc3339(event[name].as_str().unwrap()).unwrap();
-    assert_eq!(
-        stamp("receivedAt") - stamp("timestamp"),
-        TimeDelta::seconds(2)
-    );
+    assert_eq!(stamp("receivedAt") - stamp("timestamp"), TimeDelta::seconds(2));
     assert_eq!(before[0]["events"][1]["userId"], "token");
     assert_eq!(before[1]["source"], "website");
     assert_eq!(before[1]["events"][0]["properties"]["experiment_demo"], "a");
     assert_eq!(before[2]["events"][0]["traits"]["plan"], "trial");
     assert_eq!(before[3]["events"][0]["groupId"], "org");
-    assert_eq!(
-        before[4]["events"][0]["context"]["library"]["name"],
-        "example-extension"
-    );
+    assert_eq!(before[4]["events"][0]["context"]["library"]["name"], "example-extension");
     assert!(before[4]["events"][0].get("writeKey").is_none());
     assert!(before[4]["events"][0].get("requestIp").is_none());
     assert!(before[4]["events"][0]["context"].get("headers").is_none());
 
-    send(
-        "track",
-        "test-browser",
-        json!({"event":"[test]after","messageId":"after"}),
-    )
-    .send()
-    .await?
-    .error_for_status()?;
+    send("track", "test-browser", json!({"event":"[test]after","messageId":"after"}))
+        .send()
+        .await?
+        .error_for_status()?;
     let all = replay(&dir, 6).await?;
     assert_eq!(all[..5], before);
     assert_eq!(all[5]["events"][0]["messageId"], "after");

@@ -139,18 +139,8 @@ impl Active {
             file.sync_all()?;
         }
         sync_dir(dir)?;
-        tracing::info!(
-            segment = id,
-            bytes = good,
-            records,
-            "write-ahead log opened"
-        );
-        Ok(Self {
-            dir: dir.to_owned(),
-            id,
-            file,
-            len: good as u64,
-        })
+        tracing::info!(segment = id, bytes = good, records, "write-ahead log opened");
+        Ok(Self { dir: dir.to_owned(), id, file, len: good as u64 })
     }
 
     fn append(&mut self, frames: &[u8], shared: &Shared) -> io::Result<()> {
@@ -164,18 +154,13 @@ impl Active {
             sync_dir(&self.dir)?;
             (self.id, self.file, self.len) = (id, file, 0);
         }
-        let result = self
-            .file
-            .write_all(frames)
-            .and_then(|()| self.file.sync_data());
+        let result = self.file.write_all(frames).and_then(|()| self.file.sync_data());
         if let Err(error) = result {
             let _ = self.file.set_len(self.len);
             return Err(error);
         }
         self.len += frames.len() as u64;
-        shared
-            .total_bytes
-            .fetch_add(frames.len() as u64, Ordering::Relaxed);
+        shared.total_bytes.fetch_add(frames.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -219,11 +204,7 @@ impl Wal {
         let active = Active::recover(dir)?;
         let total: u64 = segments(dir)?
             .into_iter()
-            .map(|id| {
-                fs::metadata(segment_path(dir, id))
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-            })
+            .map(|id| fs::metadata(segment_path(dir, id)).map(|m| m.len()).unwrap_or(0))
             .sum();
         let shared = Arc::new(Shared {
             failed: AtomicBool::new(false),
@@ -252,9 +233,7 @@ impl Wal {
             "write-ahead log is full; delivery is behind"
         );
         let (done, result) = oneshot::channel();
-        self.jobs
-            .send((payload, done))
-            .map_err(|_| anyhow!("write-ahead log writer stopped"))?;
+        self.jobs.send((payload, done)).map_err(|_| anyhow!("write-ahead log writer stopped"))?;
         timeout(DEADLINE, result)
             .await
             .map_err(|_| anyhow!("write-ahead log append timed out"))?
@@ -272,10 +251,7 @@ async fn collect_garbage(dir: PathBuf, consumers: Vec<String>, shared: Arc<Share
     loop {
         tokio::time::sleep(GC_EVERY).await;
         if let Err(error) = collect_once(&dir, &consumers, &shared) {
-            tracing::warn!(
-                error = format!("{error:#}"),
-                "write-ahead log cleanup failed"
-            );
+            tracing::warn!(error = format!("{error:#}"), "write-ahead log cleanup failed");
         }
     }
 }
@@ -315,21 +291,11 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(dir: &Path, pos: Position) -> Self {
-        Self {
-            dir: dir.to_owned(),
-            pos,
-            file: None,
-            buf: Vec::new(),
-            start: 0,
-            bad_polls: 0,
-        }
+        Self { dir: dir.to_owned(), pos, file: None, buf: Vec::new(), start: 0, bad_polls: 0 }
     }
 
     pub fn oldest(dir: &Path) -> Result<Position> {
-        Ok(Position {
-            segment: segments(dir)?.first().copied().unwrap_or(0),
-            offset: 0,
-        })
+        Ok(Position { segment: segments(dir)?.first().copied().unwrap_or(0), offset: 0 })
     }
 
     /// Position of the next record to read, i.e. just after the last one returned.
@@ -415,10 +381,7 @@ impl Reader {
             }
             let next = segment_path(&self.dir, self.pos.segment + 1);
             if have == 0 && next.exists() {
-                self.pos = Position {
-                    segment: self.pos.segment + 1,
-                    offset: 0,
-                };
+                self.pos = Position { segment: self.pos.segment + 1, offset: 0 };
                 self.reset();
                 continue;
             }
@@ -467,11 +430,7 @@ mod tests {
         let got = drain(&mut reader);
         assert_eq!(got.len(), 400);
         for writer in 0..8u8 {
-            let mine: Vec<u8> = got
-                .iter()
-                .filter(|r| r[0] == writer)
-                .map(|r| r[1])
-                .collect();
+            let mine: Vec<u8> = got.iter().filter(|r| r[0] == writer).map(|r| r[1]).collect();
             assert_eq!(mine, (0..50u8).collect::<Vec<_>>(), "per-writer order");
         }
         assert!(reader.next().unwrap().is_none());
@@ -512,25 +471,13 @@ mod tests {
         assert!(ids.len() >= 2, "rolled over: {ids:?}");
         let shared = &wal.shared;
         collect_once(&dir, &["a".into(), "b".into()], shared).unwrap();
-        assert_eq!(
-            segments(&dir).unwrap(),
-            ids,
-            "no cursors yet: keep everything"
-        );
+        assert_eq!(segments(&dir).unwrap(), ids, "no cursors yet: keep everything");
         fs::write(dir.join("a.cursor"), format!(r#"{{"segment":{}}}"#, ids[1])).unwrap();
         collect_once(&dir, &["a".into(), "b".into()], shared).unwrap();
-        assert_eq!(
-            segments(&dir).unwrap(),
-            ids,
-            "b has not reported: keep everything"
-        );
+        assert_eq!(segments(&dir).unwrap(), ids, "b has not reported: keep everything");
         fs::write(dir.join("b.cursor"), format!(r#"{{"segment":{}}}"#, ids[1])).unwrap();
         collect_once(&dir, &["a".into(), "b".into()], shared).unwrap();
-        assert_eq!(
-            segments(&dir).unwrap(),
-            ids[1..],
-            "older segments go once both passed"
-        );
+        assert_eq!(segments(&dir).unwrap(), ids[1..], "older segments go once both passed");
         let mut reader = Reader::new(&dir, Reader::oldest(&dir).unwrap());
         assert!(!drain(&mut reader).is_empty());
     }
@@ -550,13 +497,7 @@ mod tests {
         let dir = scratch("clamp");
         let wal = Wal::open(&dir, u64::MAX, vec![]).unwrap();
         wal.publish(b"one".to_vec()).await.unwrap();
-        let mut reader = Reader::new(
-            &dir,
-            Position {
-                segment: 0,
-                offset: 9999,
-            },
-        );
+        let mut reader = Reader::new(&dir, Position { segment: 0, offset: 9999 });
         assert!(reader.next().unwrap().is_none());
         wal.publish(b"two".to_vec()).await.unwrap();
         assert_eq!(reader.next().unwrap().unwrap(), b"two");

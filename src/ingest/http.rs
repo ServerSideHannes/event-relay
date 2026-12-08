@@ -65,20 +65,12 @@ impl Source {
                 "empty source ID or write key"
             );
             let key = hash(&config.key);
-            ensure!(
-                !sources.iter().any(|source| source.key == key),
-                "duplicate write key"
-            );
+            ensure!(!sources.iter().any(|source| source.key == key), "duplicate write key");
             let masked_key = match config.key.split_once(':') {
                 Some((prefix, secret)) if !secret.is_empty() => format!("{prefix}:***"),
                 _ => "***".to_owned(),
             };
-            sources.push(Self {
-                id: config.id,
-                key,
-                masked_key,
-                client: config.client,
-            });
+            sources.push(Self { id: config.id, key, masked_key, client: config.client });
         }
         Ok(sources)
     }
@@ -126,11 +118,8 @@ fn authenticate<'a>(
 ) -> std::result::Result<&'a Source, Rejection> {
     let denied = || fail(StatusCode::UNAUTHORIZED, "invalid write key");
     let key = if let Some(auth) = headers.get(header::AUTHORIZATION) {
-        let (scheme, key) = auth
-            .to_str()
-            .map_err(|_| denied())?
-            .split_once(' ')
-            .ok_or_else(denied)?;
+        let (scheme, key) =
+            auth.to_str().map_err(|_| denied())?.split_once(' ').ok_or_else(denied)?;
         if scheme.eq_ignore_ascii_case("Basic") {
             let decoded = STANDARD.decode(key).map_err(|_| denied())?;
             let decoded = String::from_utf8(decoded).map_err(|_| denied())?;
@@ -157,11 +146,8 @@ fn parse<T: serde::de::DeserializeOwned>(
     headers: &HeaderMap,
     body: &[u8],
 ) -> std::result::Result<T, Rejection> {
-    let mime = header_value(headers, header::CONTENT_TYPE.as_str())
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim();
+    let mime =
+        header_value(headers, header::CONTENT_TYPE.as_str()).split(';').next().unwrap_or("").trim();
     if !matches!(mime, "application/json" | "text/plain") {
         return Err(fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected JSON"));
     }
@@ -169,10 +155,7 @@ fn parse<T: serde::de::DeserializeOwned>(
 }
 
 fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
+    headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default()
 }
 
 fn iso(time: DateTime<Utc>) -> String {
@@ -180,10 +163,7 @@ fn iso(time: DateTime<Utc>) -> String {
 }
 
 fn nonempty<'a>(event: &'a Fields, key: &str) -> Option<&'a str> {
-    event
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    event.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
 fn normalize(
@@ -197,14 +177,9 @@ fn normalize(
     if !matches!(kind, "track" | "page" | "identify" | "group")
         || kind == "track" && !nonempty(&event, "event").is_some_and(|s| s.len() <= 128)
     {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "unsupported event type or name",
-        ));
+        return Err(fail(StatusCode::BAD_REQUEST, "unsupported event type or name"));
     }
-    let mut context = batch
-        .and_then(|batch| batch.context.clone())
-        .unwrap_or_default();
+    let mut context = batch.and_then(|batch| batch.context.clone()).unwrap_or_default();
     if let Some(Value::Object(fields)) = event.remove("context") {
         context.extend(fields);
     }
@@ -230,9 +205,7 @@ fn normalize(
         if let Some(ip) = ip {
             context.insert("ip".into(), json!(ip));
         }
-        context
-            .entry("userAgent")
-            .or_insert_with(|| json!(header_value(headers, "user-agent")));
+        context.entry("userAgent").or_insert_with(|| json!(header_value(headers, "user-agent")));
         context.entry("locale").or_insert_with(|| {
             json!(
                 header_value(headers, "accept-language")
@@ -273,19 +246,12 @@ fn normalize(
 }
 
 pub async fn ready(AxumState(state): AxumState<Arc<State>>) -> StatusCode {
-    if state.wal.ready().await {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    }
+    if state.wal.ready().await { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
 }
 
 pub async fn sdk(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
-    const ETAG: &str = concat!(
-        "\"",
-        "33670bcad77d418de3f6d702e0d0f4e85a5c2cf0cfe0200347e9385d51ac8eb3",
-        "\""
-    );
+    const ETAG: &str =
+        concat!("\"", "33670bcad77d418de3f6d702e0d0f4e85a5c2cf0cfe0200347e9385d51ac8eb3", "\"");
     if header_value(&headers, "if-none-match") == ETAG {
         return (StatusCode::NOT_MODIFIED, [(header::ETAG, ETAG)]).into_response();
     }
@@ -360,9 +326,7 @@ pub async fn segment(
     }
     let count = events.len();
     publish(&state, source, events).await?;
-    Ok(Json(
-        json!({ "ok": true, "receivedEvents": count, "okEvents": count }),
-    ))
+    Ok(Json(json!({ "ok": true, "receivedEvents": count, "okEvents": count })))
 }
 
 async fn publish(
@@ -375,17 +339,10 @@ async fn publish(
     }
     let unavailable = || fail(StatusCode::SERVICE_UNAVAILABLE, "event log unavailable");
     let events_len = events.len();
-    let payload = serde_json::to_vec(&Record {
-        version: 1,
-        source: &source.id,
-        events,
-    })
-    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "could not encode events"))?;
+    let payload = serde_json::to_vec(&Record { version: 1, source: &source.id, events })
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "could not encode events"))?;
     if payload.len() > MAX_BODY_BYTES {
-        return Err(fail(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "event batch is too large",
-        ));
+        return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "event batch is too large"));
     }
     let bytes = payload.len();
     let kib = u32::try_from(bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
@@ -408,10 +365,7 @@ fn forwarding_requires_a_trusted_peer_and_uses_the_rightmost_untrusted_hop() {
     let peer = "::ffff:10.1.0.1".parse().unwrap();
     let trusted = ["10.1.0.0/28".parse().unwrap()];
     let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-forwarded-for",
-        "198.51.100.1, 192.0.2.2, 10.1.0.2".parse().unwrap(),
-    );
+    headers.insert("x-forwarded-for", "198.51.100.1, 192.0.2.2, 10.1.0.2".parse().unwrap());
     assert_eq!(client_ip(peer, &headers, &trusted), client);
     assert_eq!(client_ip(peer, &headers, &[]), peer.to_canonical());
     let direct = "203.0.113.1".parse().unwrap();

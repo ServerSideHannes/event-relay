@@ -109,10 +109,7 @@ pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Respon
     }
     let clickhouse_code = clickhouse_exception_code(&response);
     if status.is_server_error()
-        || matches!(
-            status,
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
-        )
+        || matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT)
     {
         let retry_after = response
             .headers()
@@ -141,13 +138,7 @@ pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Respon
 }
 
 fn clickhouse_exception_code(response: &Response) -> Option<u32> {
-    response
-        .headers()
-        .get("x-clickhouse-exception-code")?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()
+    response.headers().get("x-clickhouse-exception-code")?.to_str().ok()?.parse().ok()
 }
 
 pub async fn from_env(kind: &str) -> Result<()> {
@@ -158,13 +149,7 @@ pub async fn from_env(kind: &str) -> Result<()> {
         "mixpanel" => Sink::Mixpanel(Mixpanel::from_env()?),
         _ => bail!("expected deliver clickhouse or mixpanel"),
     };
-    run(
-        Path::new(&env::var("ANALYTICS_WAL_DIR")?),
-        kind,
-        sources,
-        sink,
-    )
-    .await
+    run(Path::new(&env::var("ANALYTICS_WAL_DIR")?), kind, sources, sink).await
 }
 
 async fn terminated() {
@@ -205,20 +190,13 @@ fn suffixed(path: &Path, extension: &str) -> PathBuf {
 impl Cursor {
     fn open(dir: &Path, name: &str, fresh: Position) -> Result<Self> {
         let path = dir.join(format!("{name}.cursor"));
-        let open = |path| {
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)
-        };
+        let open = |path| OpenOptions::new().write(true).create(true).truncate(false).open(path);
         let lock = open(suffixed(&path, ".lock"))?;
         lock.try_lock().context("cursor already in use")?;
         let (mut pos, mut unsynced) = match fs::read(&path) {
-            Ok(raw) => (
-                serde_json::from_slice::<Position>(&raw).context("invalid cursor file")?,
-                0,
-            ),
+            Ok(raw) => {
+                (serde_json::from_slice::<Position>(&raw).context("invalid cursor file")?, 0)
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => (fresh, 1),
             Err(error) => return Err(error.into()),
         };
@@ -231,14 +209,7 @@ impl Cursor {
             (pos, unsynced) = (live, 1);
         }
         let live = open(live_path)?;
-        Ok(Self {
-            path,
-            live,
-            pos,
-            unsynced,
-            synced_at: Instant::now(),
-            _lock: lock,
-        })
+        Ok(Self { path, live, pos, unsynced, synced_at: Instant::now(), _lock: lock })
     }
 
     fn advance(&mut self, pos: Position) -> Result<()> {
@@ -274,10 +245,7 @@ impl Cursor {
 /// long the log keeps delivered segments. The cursor advances after the sink acknowledges, so a
 /// crash replays at most the record in flight (at-least-once; the sinks deduplicate replays).
 pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, sink: Sink) -> Result<()> {
-    ensure!(
-        !sources.is_empty(),
-        "at least one delivery source must be configured"
-    );
+    ensure!(!sources.is_empty(), "at least one delivery source must be configured");
     let mut cursor = Cursor::open(dir, name, Reader::oldest(dir)?)?;
     let mut reader = Reader::new(dir, cursor.pos);
     let sink_name = sink.name();
@@ -368,10 +336,7 @@ async fn deliver(
 }
 
 pub fn text<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
-    event
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    event.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]
@@ -419,16 +384,10 @@ mod cursor_tests {
         for n in 1..=u64::from(SYNC_EVERY) {
             cursor.advance(at(n)).unwrap();
         }
-        assert!(
-            cursor.unsynced <= 1,
-            "checkpointed after a batch of records"
-        );
+        assert!(cursor.unsynced <= 1, "checkpointed after a batch of records");
         let durable: Position =
             serde_json::from_slice(&fs::read(dir.join("w.cursor")).unwrap()).unwrap();
         assert!(durable.offset >= u64::from(SYNC_EVERY) - 1);
-        assert!(
-            Cursor::open(&dir, "w", at(0)).is_err(),
-            "one owner per cursor"
-        );
+        assert!(Cursor::open(&dir, "w", at(0)).is_err(), "one owner per cursor");
     }
 }

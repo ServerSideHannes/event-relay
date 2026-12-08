@@ -167,10 +167,7 @@ async fn wait(dir: &Path, name: &str, count: i64) -> Result<()> {
     })
     .await
     .with_context(|| {
-        format!(
-            "worker {name} should checkpoint {count}, found {:?}",
-            next(dir, name)
-        )
+        format!("worker {name} should checkpoint {count}, found {:?}", next(dir, name))
     })?;
     Ok(())
 }
@@ -182,11 +179,7 @@ async fn append(stream: &Wal, source: &str, mut events: Vec<Value>) -> Result<()
             event["timestamp"] = json!("2026-12-01T10:00:00.123456Z");
         }
     }
-    stream
-        .publish(serde_json::to_vec(
-            &json!({"version":1,"source":source,"events":events}),
-        )?)
-        .await
+    stream.publish(serde_json::to_vec(&json!({"version":1,"source":source,"events":events}))?).await
 }
 
 const SCHEMA: &str = r#"
@@ -213,14 +206,8 @@ async fn mixpanel_filters_bots_and_emits_replayable_identify_events() -> Result<
     ]
     .map(|event| event.as_object().unwrap().clone());
     for _ in 0..2 {
-        let counts = sink
-            .deliver(&events)
-            .await
-            .expect("filtered events must not block delivery");
-        assert_eq!(
-            (counts.written, counts.bot_filtered, counts.profile_updates),
-            (1, 1, 1)
-        );
+        let counts = sink.deliver(&events).await.expect("filtered events must not block delivery");
+        assert_eq!((counts.written, counts.bot_filtered, counts.profile_updates), (1, 1, 1));
     }
     server.abort();
     let requests = state.requests.lock().unwrap();
@@ -287,18 +274,9 @@ async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Resul
         .iter()
         .filter(|(route, _)| route == "import")
         .flat_map(|(_, body)| body.as_array().unwrap().clone())
-        .map(|event| {
-            event["properties"]["$insert_id"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
+        .map(|event| event["properties"]["$insert_id"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(
-        delivered.len(),
-        7,
-        "a clean restart neither skips nor redelivers"
-    );
+    assert_eq!(delivered.len(), 7, "a clean restart neither skips nor redelivers");
     delivered.sort();
     delivered.dedup();
     assert_eq!(delivered.len(), 7, "all seven events are distinct");
@@ -342,22 +320,14 @@ async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
     let mut extra =
         Event::from_iter((0..66).map(|i| (format!("experiment_f{i:02}"), json!("variant"))));
     extra.extend([
-        (
-            "context_client_ids_ga4_session_ids_new".into(),
-            json!("fixture-session"),
-        ),
+        ("context_client_ids_ga4_session_ids_new".into(), json!("fixture-session")),
         ("credits_cost".into(), json!(0.25)),
         ("flag".into(), json!(256)),
         ("_unmapped_data".into(), json!("caller field")),
         ("unmapped_column_count".into(), json!(99)),
     ]);
     append(&stream, "app", vec![event("02", json!(extra))]).await?;
-    append(
-        &stream,
-        "app",
-        vec![event("03", json!({"credits_cost":7.0,"flag":true}))],
-    )
-    .await?;
+    append(&stream, "app", vec![event("03", json!({"credits_cost":7.0,"flag":true}))]).await?;
     let after = prepare(&dir, &group, Sink::ClickHouse(new_sink()?));
     let result = wait(&dir, &group, 3).await;
     after.abort();
@@ -476,10 +446,7 @@ async fn local_delivery_contract() -> Result<()> {
         let requests = state.requests.lock().unwrap();
         assert_eq!(requests[0], requests[1]);
     }
-    assert_eq!(
-        sql(&ch, "SELECT count() FROM events WHERE message_id='staging'").await?,
-        "0"
-    );
+    assert_eq!(sql(&ch, "SELECT count() FROM events WHERE message_id='staging'").await?, "0");
     assert_eq!(
         sql(
             &ch,
@@ -506,28 +473,21 @@ async fn local_delivery_contract() -> Result<()> {
     assert_eq!(sql(&ch, "SELECT formatDateTime(timestamp, '%f'), context_group_id, context_library_name FROM events FINAL WHERE message_id='extension'").await?,
         "123456\tworkspace\texample-extension");
     assert_eq!(
-        sql(
-            &ch,
-            "SELECT group_id, context_group_id FROM events FINAL WHERE message_id='app-page'"
-        )
-        .await?,
+        sql(&ch, "SELECT group_id, context_group_id FROM events FINAL WHERE message_id='app-page'")
+            .await?,
         "workspace"
     );
     assert_eq!(sql(&ch, "SELECT context_group_id, context_group_name FROM events FINAL WHERE message_id='company'").await?, "workspace\tExample Org");
 
     state.mixpanel_mode.store(1, Ordering::SeqCst);
-    let error = timeout(Duration::from_secs(10), mx_worker)
-        .await??
-        .unwrap_err();
+    let error = timeout(Duration::from_secs(10), mx_worker).await??.unwrap_err();
     assert!(error.to_string().contains("delivery stopped at 0:"));
     assert!(format!("{error:#}").contains("did not confirm every imported event"));
     assert_eq!(next(&dir, &mixpanel_cursor), Some(1));
 
     state.mixpanel_mode.store(3, Ordering::SeqCst);
     let mx_worker = prepare(&dir, &mixpanel_cursor, mix("local-primary")?);
-    let error = timeout(Duration::from_secs(10), mx_worker)
-        .await??
-        .unwrap_err();
+    let error = timeout(Duration::from_secs(10), mx_worker).await??.unwrap_err();
     assert!(format!("{error:#}").contains("rejected a profile update"));
     assert_eq!(next(&dir, &mixpanel_cursor), Some(3));
 
@@ -552,29 +512,16 @@ async fn local_delivery_contract() -> Result<()> {
         assert_eq!(visit["distinct_id"], "$device:anon-browser");
         assert_eq!(visit["$current_url"], "https://example.test/");
         assert_eq!(visit["utm_source"], "search");
-        assert!(
-            payload("signup_click")["properties"]
-                .get("$user_id")
-                .is_none()
-        );
-        let group = requests
-            .iter()
-            .find(|(route, _)| route == "groups")
-            .unwrap();
+        assert!(payload("signup_click")["properties"].get("$user_id").is_none());
+        let group = requests.iter().find(|(route, _)| route == "groups").unwrap();
         assert_eq!(group.1[0]["$group_key"], "organizationId");
         assert_eq!(group.1[0]["$group_id"], "workspace");
         assert_eq!(group.1[0]["$set"]["$name"], "Example Org");
-        let profile = requests
-            .iter()
-            .find(|(route, _)| route == "engage")
-            .unwrap();
+        let profile = requests.iter().find(|(route, _)| route == "engage").unwrap();
         assert_eq!(profile.1[0]["$distinct_id"], "new-user");
         assert_eq!(profile.1[0]["$set"]["$name"], "New User");
         assert_eq!(profile.1[1]["$set_once"]["initial_utm_campaign"], "launch");
-        assert_eq!(
-            profile.1[2]["$union"]["organizationId"],
-            json!(["workspace"])
-        );
+        assert_eq!(profile.1[2]["$union"]["organizationId"], json!(["workspace"]));
     }
 
     ch_worker.abort();
@@ -594,10 +541,7 @@ async fn local_delivery_contract() -> Result<()> {
     {
         let requests = state.requests.lock().unwrap();
         assert_eq!(requests.len(), before_resume + 1);
-        assert_eq!(
-            requests.last().unwrap().1[0]["properties"]["$user_id"],
-            "api-token"
-        );
+        assert_eq!(requests.last().unwrap().1[0]["properties"]["$user_id"], "api-token");
     }
 
     let replay_cursor = "clickhouse-replay".to_owned();
@@ -609,17 +553,11 @@ async fn local_delivery_contract() -> Result<()> {
     wait(&dir, &profile_replay_cursor, 5).await?;
     let projection =
         |table| format!("SELECT * FROM {table} FINAL ORDER BY message_id FORMAT JSONEachRow");
-    assert_eq!(
-        sql(&ch, &projection("events")).await?,
-        sql(&ch, &projection("replay")).await?
-    );
+    assert_eq!(sql(&ch, &projection("events")).await?, sql(&ch, &projection("replay")).await?);
     {
         let requests = state.requests.lock().unwrap();
         assert_eq!(requests[before_replay], requests[0]);
-        assert_eq!(
-            requests.last().unwrap().1[0]["properties"]["$user_id"],
-            "api-token"
-        );
+        assert_eq!(requests.last().unwrap().1[0]["properties"]["$user_id"], "api-token");
     }
     replay.abort();
     let _ = replay.await;

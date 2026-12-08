@@ -60,9 +60,7 @@ pub(super) async fn serve() -> Result<()> {
         .collect::<Result<Vec<_>, _>>()
         .context("invalid trusted proxy CIDR")?;
     anyhow::ensure!(
-        trusted_proxies
-            .iter()
-            .all(|network| network.prefix_len() != 0),
+        trusted_proxies.iter().all(|network| network.prefix_len() != 0),
         "trusting every proxy is not allowed"
     );
     tracing::info!(
@@ -74,12 +72,9 @@ pub(super) async fn serve() -> Result<()> {
     let bind = env::var("ANALYTICS_BIND").unwrap_or_else(|_| "127.0.0.1:3049".into());
     let listener = TcpListener::bind(bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "ingest listening");
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown())
-    .await?;
+    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(shutdown())
+        .await?;
     tracing::info!("ingest shut down");
     Ok(())
 }
