@@ -16,6 +16,12 @@ ingest:
 workers: {}
 workerConfigMaps: {}
 
+ingress:
+  host: ""
+  tlsSecret: ""
+  entryPoints: [websecure]
+  writeKeys: []
+
 resources:
   requests:
     cpu: 50m

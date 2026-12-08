@@ -51,6 +51,8 @@ The chart runs a StatefulSet of `replicas` pods (default 2), spread over nodes. 
 
 To enable a sink, create a Secret with its settings and `ANALYTICS_DELIVERY_SOURCES` (see below) and set `workers.<sink>` to its name, for example `--set-string workers.clickhouse=event-relay-clickhouse`. Supported sinks are `clickhouse` and `mixpanel`; create the ClickHouse table first. Non-secret settings can go in a ConfigMap named by `workerConfigMaps.<sink>`; keys in the Secret override it. The chart only references existing Secrets and ConfigMaps, so manage ExternalSecrets separately.
 
+Set `ingress.host` to publish the browser endpoints (`/p.js` and `/api/s/*`) through a Traefik `IngressRoute` on `ingress.entryPoints` (default `websecure`), with TLS from `ingress.tlsSecret`. Server batches (`/v1/batch`) stay internal. List the accepted browser keys in `ingress.writeKeys` by key ID, the part before `:`, to reject other keys at the edge; add `origin` to a key to also require that `Origin` header. With no keys listed, every POST is forwarded and ingest checks the key.
+
 Set `logLevel` (for example `event_relay=debug,warn`) to pass `RUST_LOG` to every container; unset, the image logs at `info`.
 
 To publish a chart release, bump its `version` in `charts/event-relay/Chart.yaml` and merge to `main`. Published versions are not overwritten.

@@ -65,8 +65,15 @@ check_rejected "non-string worker secret" --set workers.clickhouse=true
 check_rejected "non-numeric log size limit" --set-string wal.maxBytes=lots
 check_rejected "zero replicas" --set replicas=0
 
-labels=$(render "${workers[@]}")
-check "recommended labels on every resource" "4" "$(count 'helm.sh/chart: event-relay-' <<<"$labels")"
+check "no route without a host" "0" "$(count '^kind: IngressRoute' <<<"$out")"
+route=$(render --set-string ingress.host=x.example --set-string 'ingress.writeKeys[0].id=pub' --set-string 'ingress.writeKeys[1].id=app' --set-string 'ingress.writeKeys[1].origin=https://app.example')
+check "route admits each listed key" "1" "$(count 'HeaderRegexp\(`X-Write-Key`, `\^pub:`\) \|\| \(Header\(`Origin`, `https://app.example`\) && HeaderRegexp\(`X-Write-Key`, `\^app:`\)\)' <<<"$route")"
+check "route admits any key when none are listed" "1" "$(count '\(Method\(`POST`\)\)' <<<"$(render --set-string ingress.host=x.example)")"
+check_rejected "full write key in the route" --set-string ingress.host=x.example --set-string 'ingress.writeKeys[0].id=pub:secret'
+check_rejected "origin with a path" --set-string ingress.host=x.example --set-string 'ingress.writeKeys[0].id=pub' --set-string 'ingress.writeKeys[0].origin=https://x.example/`) || Host(`y'
+
+labels=$(render "${workers[@]}" --set-string ingress.host=x.example)
+check "recommended labels on every resource" "5" "$(count 'helm.sh/chart: event-relay-' <<<"$labels")"
 check "pod templates carry no chart version" "0" "$(awk '/^  template:/{t=1} /^    spec:/{t=0} t' <<<"$labels" | count 'helm.sh/chart')"
 
 exit $fail
