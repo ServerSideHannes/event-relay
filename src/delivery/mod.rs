@@ -176,7 +176,7 @@ pub struct Worker {
     pub sink: Sink,
 }
 
-pub async fn from_env(kinds: &[String]) -> Result<()> {
+pub fn workers_from_env(kinds: &[String]) -> Result<Vec<Worker>> {
     ensure!(
         kinds.iter().collect::<BTreeSet<_>>().len() == kinds.len(),
         "a sink may be listed only once"
@@ -201,7 +201,7 @@ pub async fn from_env(kinds: &[String]) -> Result<()> {
             }
             "clickhouse-json" => Sink::ClickHouse(ClickHouse::from_env(&url)?.with_json_payload()),
             "mixpanel" => Sink::Mixpanel(Mixpanel::from_env(&url)?),
-            _ => bail!("expected deliver clickhouse-json, clickhouse, or mixpanel"),
+            _ => bail!("expected clickhouse-json, clickhouse, or mixpanel"),
         };
         workers.push(Worker {
             name: kind.clone(),
@@ -209,13 +209,23 @@ pub async fn from_env(kinds: &[String]) -> Result<()> {
             sink,
         });
     }
-    run_all(Path::new(&env::var("ANALYTICS_WAL_DIR")?), workers).await
+    Ok(workers)
 }
 
+/// The `deliver` command: a delivery-only process that shares the log directory with ingest.
+pub async fn from_env(kinds: &[String]) -> Result<()> {
+    let dir = env::var("ANALYTICS_WAL_DIR")?;
+    supervise(Path::new(&dir), workers_from_env(kinds)?).await;
+    Ok(())
+}
+
+const RESTART_AFTER: Duration = Duration::from_secs(30);
+
 /// Runs each sink as its own task with its own cursor and retry loop, so one sink's outage never
-/// holds back another. The first fatal error ends the process (dropping the set aborts the
-/// other tasks); their durable and live cursor files make the restart resume where they were.
-pub async fn run_all(dir: &Path, workers: Vec<Worker>) -> Result<()> {
+/// holds back another. A fatal error (rejected credentials, unmappable event) is logged and the
+/// sink restarts from its cursor after a pause: it never takes down the process, which in the
+/// single-container deployment is also the collector. Returns once shutdown is requested.
+pub async fn supervise(dir: &Path, workers: Vec<Worker>) {
     let mut tasks = JoinSet::new();
     for Worker {
         name,
@@ -224,12 +234,22 @@ pub async fn run_all(dir: &Path, workers: Vec<Worker>) -> Result<()> {
     } in workers
     {
         let dir = dir.to_owned();
-        tasks.spawn(async move { run(&dir, &name, sources, sink).await });
+        tasks.spawn(async move {
+            loop {
+                match run(&dir, &name, sources.clone(), &sink).await {
+                    Ok(()) => return,
+                    Err(error) => {
+                        tracing::error!(sink = %name, error = format!("{error:#}"), "delivery stopped; restarting from its cursor");
+                        tokio::select! {
+                            () = sleep(RESTART_AFTER) => {}
+                            () = terminated() => return,
+                        }
+                    }
+                }
+            }
+        });
     }
-    while let Some(done) = tasks.join_next().await {
-        done??;
-    }
-    Ok(())
+    while tasks.join_next().await.is_some() {}
 }
 
 async fn terminated() {
@@ -339,7 +359,7 @@ impl Cursor {
 /// Tails the write-ahead log in `dir` for one sink. `name` identifies its cursor, which gates how
 /// long the log keeps delivered segments. The cursor advances after the sink acknowledges, so a
 /// crash replays at most the record in flight (at-least-once; the sinks deduplicate replays).
-pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, sink: Sink) -> Result<()> {
+pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, sink: &Sink) -> Result<()> {
     ensure!(
         !sources.is_empty(),
         "at least one delivery source must be configured"
@@ -349,7 +369,7 @@ pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, sink: Sink) 
     let sink_name = sink.name();
     tracing::info!(sink = sink_name, sources = ?sources, segment = cursor.pos.segment, offset = cursor.pos.offset, "delivery started");
     let result = tokio::select! {
-        result = deliver(&mut cursor, &mut reader, &sources, &sink) => result,
+        result = deliver(&mut cursor, &mut reader, &sources, sink) => result,
         () = terminated() => {
             tracing::info!("shutdown requested, saving the delivery cursor");
             Ok(())

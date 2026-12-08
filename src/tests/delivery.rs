@@ -122,7 +122,7 @@ async fn sql(url: &str, query: &str) -> Result<String> {
 fn prepare(dir: &Path, name: &str, sink: Sink) -> JoinHandle<Result<()>> {
     let (dir, name) = (dir.to_owned(), name.to_owned());
     tokio::spawn(async move {
-        delivery::run(&dir, &name, ["app".into(), "website".into()].into(), sink).await
+        delivery::run(&dir, &name, ["app".into(), "website".into()].into(), &sink).await
     })
 }
 
@@ -323,28 +323,40 @@ async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Resul
     Ok(())
 }
 
+async fn mock_mixpanel(mode: u8) -> Result<(Arc<Mock>, String, JoinHandle<()>)> {
+    let state = Arc::new(Mock {
+        clickhouse: String::new(),
+        lost_insert_response: AtomicBool::new(false),
+        rejected_insert: AtomicU16::new(0),
+        mixpanel_mode: AtomicU8::new(mode),
+        requests: Mutex::new(Vec::new()),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let app = Router::new()
+        .route("/{route}", post(mixpanel))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Ok((state, url, server))
+}
+
+fn imported(state: &Mock) -> usize {
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(route, _)| route == "import")
+        .flat_map(|(_, body)| body.as_array().unwrap().clone())
+        .count()
+}
+
 /// One process runs two sinks: while one is down the other keeps delivering, and once it recovers
 /// it catches up from its own cursor without the healthy sink seeing any duplicate.
 #[tokio::test]
 async fn one_sink_outage_does_not_stall_the_other() -> Result<()> {
-    let serve = |mode: u8| async move {
-        let state = Arc::new(Mock {
-            clickhouse: String::new(),
-            lost_insert_response: AtomicBool::new(false),
-            rejected_insert: AtomicU16::new(0),
-            mixpanel_mode: AtomicU8::new(mode),
-            requests: Mutex::new(Vec::new()),
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let app = Router::new()
-            .route("/{route}", post(mixpanel))
-            .with_state(state.clone());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Ok::<_, anyhow::Error>((state, url, server))
-    };
-    let (down, down_url, down_server) = serve(0).await?;
-    let (up, up_url, up_server) = serve(2).await?;
+    let (down, down_url, down_server) = mock_mixpanel(0).await?;
+    let (up, up_url, up_server) = mock_mixpanel(2).await?;
     let sink = |url: &str| {
         Ok::<_, anyhow::Error>(Sink::Mixpanel(Mixpanel::new(
             url,
@@ -370,7 +382,7 @@ async fn one_sink_outage_does_not_stall_the_other() -> Result<()> {
     let all = tokio::spawn({
         let dir = dir.clone();
         let workers = vec![worker("down", &down_url)?, worker("up", &up_url)?];
-        async move { delivery::run_all(&dir, workers).await }
+        async move { delivery::supervise(&dir, workers).await }
     });
 
     wait(&dir, "up", 5).await?;
@@ -379,10 +391,7 @@ async fn one_sink_outage_does_not_stall_the_other() -> Result<()> {
         Some(0),
         "the failing sink holds only its own cursor"
     );
-    assert!(
-        !all.is_finished(),
-        "retryable failures never end the process"
-    );
+    assert!(!all.is_finished(), "retryable failures never end delivery");
 
     down.mixpanel_mode.store(2, Ordering::SeqCst);
     wait(&dir, "down", 5).await?;
@@ -390,16 +399,6 @@ async fn one_sink_outage_does_not_stall_the_other() -> Result<()> {
     down_server.abort();
     up_server.abort();
 
-    let imported = |state: &Mock| {
-        state
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(route, _)| route == "import")
-            .flat_map(|(_, body)| body.as_array().unwrap().clone())
-            .count()
-    };
     assert_eq!(
         imported(&up),
         5,
@@ -409,6 +408,50 @@ async fn one_sink_outage_does_not_stall_the_other() -> Result<()> {
         imported(&down) >= 5,
         "the recovered sink received every event"
     );
+    Ok(())
+}
+
+/// A fatal sink error is logged and retried later: it neither ends delivery nor stalls another sink.
+#[tokio::test]
+async fn a_fatal_sink_error_neither_ends_delivery_nor_stalls_another_sink() -> Result<()> {
+    let (_bad, bad_url, bad_server) = mock_mixpanel(1).await?;
+    let (good, good_url, good_server) = mock_mixpanel(2).await?;
+    let worker = |name: &str, url: &str| Worker {
+        name: name.into(),
+        sources: ["app".into()].into(),
+        sink: Sink::Mixpanel(
+            Mixpanel::new(
+                url,
+                "local-fatal".into(),
+                "local-token".into(),
+                ("api".into(), "test".into()),
+                "organizationId".into(),
+            )
+            .unwrap(),
+        ),
+    };
+    let dir = crate::wal::scratch("fatal");
+    let log = Wal::open(&dir, u64::MAX, vec!["bad".into(), "good".into()], true)?;
+    for id in ["f1", "f2", "f3"] {
+        let event = json!({"type":"track","event":"[test]fatal","userId":"u","messageId":id});
+        append(&log, "app", vec![event]).await?;
+    }
+    let all = tokio::spawn({
+        let dir = dir.clone();
+        let workers = vec![worker("bad", &bad_url), worker("good", &good_url)];
+        async move { delivery::supervise(&dir, workers).await }
+    });
+    wait(&dir, "good", 3).await?;
+    sleep(Duration::from_millis(300)).await;
+    assert!(!all.is_finished(), "a fatal error never ends delivery");
+    assert!(
+        next(&dir, "bad").is_none_or(|count| count == 0),
+        "the rejected sink acknowledges nothing"
+    );
+    all.abort();
+    bad_server.abort();
+    good_server.abort();
+    assert_eq!(imported(&good), 3);
     Ok(())
 }
 

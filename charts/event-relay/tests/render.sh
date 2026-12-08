@@ -28,14 +28,15 @@ count() { grep -cE "$1" || true; }
 
 none=$(render)
 check "no workers: one StatefulSet" "1" "$(count '^kind: StatefulSet' <<<"$none")"
-check "no workers: only the ingest container" "1" "$(count '^        - name: (event-relay|delivery)$' <<<"$none")"
-check "no workers: no log consumers" "1" "$(count 'ANALYTICS_WAL_CONSUMERS' <<<"$none")"
+check "no workers: only the ingest container" "1" "$(count '^        - name: ' <<<"$none")"
+check "no workers: no delivery sinks" "0" "$(count 'ANALYTICS_DELIVERY_SINKS' <<<"$none")"
 
 out=$(render "${workers[@]}")
 check "every pod runs ingest and every sink" "1" "$(count '^kind: StatefulSet' <<<"$out")"
-check "ingest plus one delivery container for all sinks" "2" "$(count '^        - name: (event-relay|delivery)$' <<<"$out")"
-check "delivery runs every sink in one process" "1" "$(count '^          args: \[deliver, "clickhouse", "mixpanel"\]$' <<<"$out")"
-check "a single sink still renders one delivery process" "1" "$(count '^          args: \[deliver, "mixpanel"\]$' <<<"$(render --set-string workers.mixpanel=mp-secret)")"
+check "one container runs ingest and every sink" "1" "$(count '^        - name: ' <<<"$out")"
+check "no separate delivery workload or process" "0" "$(count 'kind: Deployment|args: \[deliver' <<<"$out")"
+check "the container is told which sinks to run" "1" "$(count '^              value: "clickhouse mixpanel"$' <<<"$out")"
+check "a single sink is listed alone" "1" "$(count '^              value: "mixpanel"$' <<<"$(render --set-string workers.mixpanel=mp-secret)")"
 check "two independent pods by default" "1" "$(count '^  replicas: 2$' <<<"$out")"
 check "pods start and fail independently" "1" "$(count 'podManagementPolicy: Parallel' <<<"$out")"
 check "ingest drains before stopping" "1" "$(count 'command: \[sleep, "5"\]' <<<"$out")"
@@ -47,15 +48,14 @@ check "replicas override" "1" "$(count '^  replicas: 5$' <<<"$(render --set repl
 check "each pod gets its own volume" "1" "$(count '^  volumeClaimTemplates:' <<<"$out")"
 check "claim template is fully specified, so Argo CD sees no drift" "2" "$(count '^    - apiVersion: v1$|^      kind: PersistentVolumeClaim$' <<<"$out")"
 check "no standalone volume claim" "0" "$(count '^kind: PersistentVolumeClaim' <<<"$out")"
-check "every container mounts the log volume" "2" "$(count 'mountPath: /var/lib/event-relay' <<<"$out")"
-check "ingest gates log cleanup on both sinks" "1" "$(count 'value: "clickhouse mixpanel"' <<<"$out")"
+check "the container mounts the log volume" "1" "$(count 'mountPath: /var/lib/event-relay' <<<"$out")"
 check "worker secrets are mounted" "2" "$(count 'name: "(ch|mp)-secret"' <<<"$out")"
 check "no Kafka settings remain" "0" "$(grep -ci kafka <<<"$out" || true)"
 check "volumes survive uninstall and scale-down" "2" "$(count 'when(Deleted|Scaled): Retain' <<<"$out")"
 
 check "RUST_LOG unset by default" "0" "$(count 'RUST_LOG' <<<"$out")"
 logged=$(render "${workers[@]}" --set-string 'logLevel=event_relay=debug\,warn')
-check "RUST_LOG reaches ingest and delivery" "2" "$(count 'value: "event_relay=debug,warn"' <<<"$logged")"
+check "RUST_LOG reaches the container" "1" "$(count 'value: "event_relay=debug,warn"' <<<"$logged")"
 
 init=$(render "${workers[@]}" --set 'workerInitContainers.mixpanel[0].name=wait' --set 'workerInitContainers.mixpanel[0].image=busybox')
 check "init container only for an enabled worker" "1" "$(count 'name: wait' <<<"$init")"
