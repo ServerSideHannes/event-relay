@@ -212,13 +212,6 @@ pub fn workers_from_env(kinds: &[String]) -> Result<Vec<Worker>> {
     Ok(workers)
 }
 
-/// The `deliver` command: a delivery-only process that shares the log directory with ingest.
-pub async fn from_env(kinds: &[String]) -> Result<()> {
-    let dir = env::var("ANALYTICS_WAL_DIR")?;
-    supervise(Path::new(&dir), workers_from_env(kinds)?).await;
-    Ok(())
-}
-
 const RESTART_AFTER: Duration = Duration::from_secs(30);
 
 /// Runs each sink as its own task with its own cursor and retry loop, so one sink's outage never

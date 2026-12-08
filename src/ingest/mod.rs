@@ -40,23 +40,12 @@ pub(super) async fn serve() -> Result<()> {
         .map(str::parse)
         .collect::<Result<Vec<HeaderValue>, _>>()?;
     let wal_dir = PathBuf::from(env::var("ANALYTICS_WAL_DIR")?);
-    let words = |name| {
-        env::var(name)
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<String>>()
-    };
-    let sinks = words("ANALYTICS_DELIVERY_SINKS");
-    let mut consumers = words("ANALYTICS_WAL_CONSUMERS");
-    consumers.extend(sinks.clone());
-    consumers.sort();
-    consumers.dedup();
-    let workers = if sinks.is_empty() {
-        Vec::new()
-    } else {
-        delivery::workers_from_env(&sinks)?
-    };
+    let sinks: Vec<String> = env::var("ANALYTICS_DELIVERY_SINKS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let workers = delivery::workers_from_env(&sinks)?;
     let wal = Wal::open(
         &wal_dir,
         env::var("ANALYTICS_WAL_MAX_BYTES")
@@ -65,7 +54,7 @@ pub(super) async fn serve() -> Result<()> {
             .transpose()
             .context("invalid ANALYTICS_WAL_MAX_BYTES")?
             .unwrap_or(DEFAULT_WAL_MAX_BYTES),
-        consumers,
+        sinks,
         !env::var("ANALYTICS_WAL_SYNC").is_ok_and(|value| value == "false"),
     )?;
     let trusted_proxies = env::var("ANALYTICS_TRUSTED_PROXIES")

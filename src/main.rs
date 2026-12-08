@@ -24,14 +24,11 @@ fn init_logging() {
 }
 
 async fn run() -> Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    match args.as_slice() {
-        [cmd, kinds @ ..] if cmd == "deliver" && !kinds.is_empty() => {
-            delivery::from_env(kinds).await
-        }
-        [] => ingest::serve().await,
-        _ => anyhow::bail!("usage: event-relay [deliver <clickhouse-json|clickhouse|mixpanel>...]"),
-    }
+    anyhow::ensure!(
+        env::args().len() == 1,
+        "event-relay takes no arguments; configure it with ANALYTICS_* variables"
+    );
+    ingest::serve().await
 }
 
 #[tokio::main]
