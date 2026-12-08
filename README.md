@@ -41,15 +41,17 @@ helm upgrade --install event-relay oci://ghcr.io/serversidehannes/charts/event-r
 kubectl port-forward svc/event-relay-ingest 3049:3049
 ```
 
-The chart runs a StatefulSet of `replicas` independent pods (default 2). Each pod runs ingest and every enabled sink as containers sharing its own log volume (`wal-<release>-ingest-<n>`, sized by `wal.size`, default 10Gi, with `wal.storageClassName`), and pods are spread over nodes. Pods do not coordinate: the Service load-balances requests across ready pods, so losing a pod does not stop ingest, and each pod delivers only the events it accepted. Events accepted by a pod that dies stay in its volume and are delivered when the pod is rescheduled, so use a storage class whose volume can reattach elsewhere if you need to survive node loss, such as a replicated Longhorn volume. Order across pods is not preserved, and ClickHouse and Mixpanel must tolerate that and duplicates (`ReplacingMergeTree`, Mixpanel `$insert_id`). A pod holds data only until its workers deliver it, normally one or two 64 MiB files; if a sink is down the log grows until `wal.maxBytes` (default 8 GiB), then that pod answers 503 and the other pods keep accepting. At about 360 bytes per minimal test event that is roughly 20M events per pod; real browser events are larger. A rolling restart updates one pod at a time and, in a test with 600 requests/s through three pods, dropped about 0.02% of requests from a client that does not retry; clients that retry see no loss. Scaling down or uninstalling keeps the volumes (including undelivered events) so nothing is lost silently: scale back up, or drain the pod's sinks, before deleting an orphaned `wal-*` claim.
+The chart runs a StatefulSet of `replicas` pods (default 2), spread over nodes. Each pod runs ingest and every enabled sink as containers sharing its own log volume (`wal-<release>-ingest-<n>`, `wal.size` default 10Gi, `wal.storageClassName`). Pods do not coordinate: the Service balances requests across ready pods, and each pod delivers only the events it accepted.
 
-To enable a worker, create a Secret with the sink settings and `ANALYTICS_DELIVERY_SOURCES` (see below). For example, use `--set-string workers.clickhouse=event-relay-clickhouse` on the Helm command. The chart supports `clickhouse` and `mixpanel`. Create the destination table before enabling ClickHouse. A pod that fails is restarted by Kubernetes and its workers resume from their cursors, so accepted events are not lost; there is no hot standby for a single pod's log, which is why the chart defaults to two pods.
+- A failed pod restarts and its workers resume from their cursors. Its undelivered events wait in its volume, so to survive node loss use a storage class that can reattach elsewhere, such as replicated Longhorn.
+- Order across pods is not preserved and delivery can repeat events, so destinations must tolerate both (`ReplacingMergeTree`, Mixpanel `$insert_id`).
+- While a sink is down a pod's log grows until `wal.maxBytes` (default 8 GiB, keep it below `wal.size`); then that pod answers 503 and the others keep accepting.
+- Rolling restarts update one pod at a time; clients that retry lose nothing.
+- Scaling down or uninstalling keeps the volumes. Scale back up, or let the pod's sinks drain, before deleting an orphaned `wal-*` claim.
 
-Non-secret worker settings can live in a ConfigMap instead: set `workerConfigMaps.<worker>` to its name. It is loaded before the Secret, so a key in the Secret overrides the same key in the ConfigMap. Keep credentials in the Secret.
+To enable a sink, create a Secret with its settings and `ANALYTICS_DELIVERY_SOURCES` (see below) and set `workers.<sink>` to its name, for example `--set-string workers.clickhouse=event-relay-clickhouse`. Supported sinks are `clickhouse` and `mixpanel`; create the ClickHouse table first. Non-secret settings can go in a ConfigMap named by `workerConfigMaps.<sink>`; keys in the Secret override it. The chart only references existing Secrets and ConfigMaps, so manage ExternalSecrets separately.
 
-The chart only references existing Kubernetes Secrets and ConfigMaps. If you use External Secrets Operator, manage your ExternalSecret separately and pass the name of the resulting Secret to the chart.
-
-Set `logLevel` (for example `event_relay=debug,warn`) to pass `RUST_LOG` to every deployment; it is unset by default, so the image logs at `info`.
+Set `logLevel` (for example `event_relay=debug,warn`) to pass `RUST_LOG` to every container; unset, the image logs at `info`.
 
 To publish a chart release, bump its `version` in `charts/event-relay/Chart.yaml` and merge to `main`. Published versions are not overwritten.
 
