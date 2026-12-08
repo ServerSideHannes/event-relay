@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Renders the chart with helm and checks the delivery topology. Run from the repository root.
+# Renders the chart with helm and checks the pod topology. Run from the repository root.
 set -euo pipefail
 chart=charts/event-relay
-base=(--set-string kafka.bootstrapServers=kafka:9092)
 workers=(--set-string workers.clickhouse=ch-secret --set-string workers.mixpanel=mp-secret)
 fail=0
 
-render() { helm template r "$chart" "${base[@]}" "$@"; }
+render() { helm template r "$chart" "$@"; }
 check() {
   local name=$1 expected=$2 actual=$3
   if [[ "$actual" != "$expected" ]]; then
@@ -16,23 +15,32 @@ check() {
     echo "ok   $name"
   fi
 }
+check_rejected() {
+  local name=$1; shift
+  if render "$@" >/dev/null 2>&1; then
+    echo "FAIL $name must be rejected" >&2
+    fail=1
+  else
+    echo "ok   $name rejected"
+  fi
+}
 count() { grep -cE "$1" || true; }
 
 none=$(render)
-check "no workers: ingest only" "1" "$(count '^kind: Deployment' <<<"$none")"
-check "no workers: no delivery deployment" "0" "$(count 'name: r-delivery' <<<"$none")"
+check "no workers: one deployment" "1" "$(count '^kind: Deployment' <<<"$none")"
+check "no workers: only the ingest container" "1" "$(count '^        - name: (event-relay|clickhouse|mixpanel)$' <<<"$none")"
+check "no workers: no log consumers" "1" "$(count 'ANALYTICS_WAL_CONSUMERS' <<<"$none")"
 
 out=$(render "${workers[@]}")
-check "ingest plus one delivery deployment" "2" "$(count '^kind: Deployment' <<<"$out")"
-check "two replicas by default" "1" "$(count '^  replicas: 2$' <<<"$out")"
-check "a container per sink" "2" "$(count '^        - name: (clickhouse|mixpanel)$' <<<"$out")"
-check "one consumer group per sink" "2" "$(count 'value: "r-(clickhouse|mixpanel)"$' <<<"$out")"
-check "pod disruption budget" "1" "$(count '^kind: PodDisruptionBudget' <<<"$out")"
-check "no cursor volumes" "0" "$(count 'PersistentVolumeClaim|ANALYTICS_DELIVERY_CURSOR|persistentVolumeClaim' <<<"$out")"
+check "one pod runs ingest and every sink" "1" "$(count '^kind: Deployment' <<<"$out")"
+check "a container per sink plus ingest" "3" "$(count '^        - name: (event-relay|clickhouse|mixpanel)$' <<<"$out")"
+check "one replica that never overlaps itself" "2" "$(count '^  replicas: 1$|^    type: Recreate$' <<<"$out")"
+check "one shared volume" "1" "$(count '^kind: PersistentVolumeClaim' <<<"$out")"
+check "every container mounts the log volume" "3" "$(count 'mountPath: /var/lib/event-relay' <<<"$out")"
+check "ingest gates log cleanup on both sinks" "1" "$(count 'value: "clickhouse mixpanel"' <<<"$out")"
 check "worker secrets are mounted" "2" "$(count 'name: "(ch|mp)-secret"' <<<"$out")"
-
-single=$(render "${workers[@]}" --set delivery.replicas=1)
-check "single replica has no budget" "0" "$(count '^kind: PodDisruptionBudget' <<<"$single")"
+check "no Kafka settings remain" "0" "$(grep -ci kafka <<<"$out" || true)"
+check "the volume survives uninstall" "1" "$(count 'helm.sh/resource-policy: keep' <<<"$out")"
 
 check "RUST_LOG unset by default" "0" "$(count 'RUST_LOG' <<<"$out")"
 logged=$(render "${workers[@]}" --set-string 'logLevel=event_relay=debug\,warn')
@@ -47,34 +55,14 @@ check "no ConfigMap reference by default" "0" "$(count 'configMapRef' <<<"$out")
 cm=$(render "${workers[@]}" --set-string ingest.configMap=ing-cm --set-string workerConfigMaps.mixpanel=mp-cm)
 check "ConfigMaps reach ingest and the named worker only" "2" "$(count 'name: "(ing|mp)-cm"' <<<"$cm")"
 check "Secrets are still mounted beside ConfigMaps" "3" "$(count 'name: "(ch|mp)-secret"|name: "event-relay-ingest"' <<<"$cm")"
-if render --set-string workers.clickhouse=ch-secret --set-string workerConfigMaps.mixpanel=mp-cm >/dev/null 2>&1; then
-  echo "FAIL ConfigMap for a disabled worker must be rejected" >&2
-  fail=1
-else
-  echo "ok   ConfigMap for a disabled worker rejected"
-fi
-
-if render --set-string workers.bogus=x >/dev/null 2>&1; then
-  echo "FAIL unsupported worker must be rejected" >&2
-  fail=1
-else
-  echo "ok   unsupported worker rejected"
-fi
-labels=$(render "${workers[@]}" --set-string ingress.host=x.example)
-check "recommended labels on every resource" "5" "$(count 'helm.sh/chart: event-relay-' <<<"$labels")"
-check "pod templates carry no chart version" "0" "$(awk '/^  template:/{t=1} /^    spec:/{t=0} t' <<<"$labels" | count 'helm.sh/chart')"
-
-check_rejected() {
-  local name=$1; shift
-  if render "$@" >/dev/null 2>&1; then
-    echo "FAIL $name must be rejected" >&2
-    fail=1
-  else
-    echo "ok   $name rejected"
-  fi
-}
-check_rejected "non-integer delivery.replicas" --set-string delivery.replicas=two
-check_rejected "zero delivery.replicas" --set delivery.replicas=0
+check_rejected "ConfigMap for a disabled worker" --set-string workers.clickhouse=ch-secret --set-string workerConfigMaps.mixpanel=mp-cm
+check_rejected "unsupported worker" --set-string workers.bogus=x
 check_rejected "non-string worker secret" --set workers.clickhouse=true
+check_rejected "non-numeric log size limit" --set-string wal.maxBytes=lots
+check_rejected "unknown sync mode" --set-string wal.sync=maybe
+
+labels=$(render "${workers[@]}" --set-string ingress.host=x.example)
+check "recommended labels on every resource" "4" "$(count 'helm.sh/chart: event-relay-' <<<"$labels")"
+check "pod templates carry no chart version" "0" "$(awk '/^  template:/{t=1} /^    spec:/{t=0} t' <<<"$labels" | count 'helm.sh/chart')"
 
 exit $fail

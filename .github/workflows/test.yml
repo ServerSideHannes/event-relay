@@ -15,7 +15,7 @@ jobs:
           persist-credentials: false
       - name: Lint the chart and check its rendered topology
         run: |
-          helm lint charts/event-relay --set-string kafka.bootstrapServers=kafka:9092
+          helm lint charts/event-relay
           charts/event-relay/tests/render.sh
       - name: Validate rendered manifests against Kubernetes schemas
         run: |
@@ -23,38 +23,25 @@ jobs:
             https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz
           echo "c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3  $RUNNER_TEMP/kubeconform.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/kubeconform.tgz" -C "$RUNNER_TEMP" kubeconform
-          set=(--set-string kafka.bootstrapServers=kafka:9092 --set-string workers.clickhouse=ch --set-string workers.mixpanel=mp --set-string ingress.host=relay.example.com)
+          set=(--set-string workers.clickhouse=ch --set-string workers.mixpanel=mp --set-string ingress.host=relay.example.com)
           for extra in "" "--set ingress.traefik.enabled=true"; do
             # shellcheck disable=SC2086
             helm template r charts/event-relay "${set[@]}" $extra |
               "$RUNNER_TEMP/kubeconform" -strict -summary -ignore-missing-schemas
           done
-      - name: Start disposable Kafka and ClickHouse
+      - name: Start a disposable ClickHouse
         run: |
-          docker run -d --name test-kafka -p 127.0.0.1:19092:9092 \
-            -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
-            -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
-            -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:19092 \
-            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
-            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
-            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
-            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
-            -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
-            apache/kafka:4.2.0
           docker run -d --name test-clickhouse -p 127.0.0.1:18123:8123 \
             -e CLICKHOUSE_USER=analytics-test -e CLICKHOUSE_PASSWORD=analytics-test \
             -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
             clickhouse/clickhouse-server:latest
           for _ in $(seq 60); do
-            docker logs test-kafka 2>&1 | grep -q 'Kafka Server started' &&
-              curl -fsS -u analytics-test:analytics-test 'http://127.0.0.1:18123/?query=SELECT+1' >/dev/null 2>&1 && exit 0
+            curl -fsS -u analytics-test:analytics-test 'http://127.0.0.1:18123/?query=SELECT+1' >/dev/null 2>&1 && exit 0
             sleep 2
           done
-          echo "Kafka or ClickHouse did not start" >&2
+          echo "ClickHouse did not start" >&2
           exit 1
-      - name: Run all tests, including failover
+      - name: Run all tests, including the ClickHouse integration tests
         env:
-          TEST_KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:19092
-          TEST_KAFKA_CONTAINER: test-kafka
           TEST_CLICKHOUSE_URL: http://127.0.0.1:18123
         run: cargo test --locked -- --include-ignored --test-threads=1

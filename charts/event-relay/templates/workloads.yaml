@@ -1,5 +1,3 @@
-{{- $bootstrap := required "kafka.bootstrapServers is required" .Values.kafka.bootstrapServers }}
-{{- $topic := required "kafka.topic is required" .Values.kafka.topic }}
 {{- range $sink, $_ := .Values.workers }}
 {{- if not (has $sink (list "clickhouse-json" "clickhouse" "mixpanel")) }}
 {{- fail (printf "unsupported worker: %s" $sink) }}
@@ -10,8 +8,28 @@
 {{- fail (printf "workerConfigMaps.%s has no matching worker" $sink) }}
 {{- end }}
 {{- end }}
-{{- $podSecurity := dict "runAsNonRoot" true "runAsUser" 65532 "runAsGroup" 65532 "seccompProfile" (dict "type" "RuntimeDefault") }}
+{{- $podSecurity := dict "runAsNonRoot" true "runAsUser" 65532 "runAsGroup" 65532 "fsGroup" 65532 "seccompProfile" (dict "type" "RuntimeDefault") }}
 {{- $containerSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
+{{- $walDir := "/var/lib/event-relay" }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Release.Name }}-wal
+  labels:
+    {{- include "event-relay.labels" (dict "root" $ "component" "ingest") | nindent 4 }}
+  {{- with .Values.wal.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.wal.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.wal.size }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -21,6 +39,8 @@ metadata:
     {{- include "event-relay.labels" (dict "root" $ "component" "ingest") | nindent 4 }}
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 6 }}
@@ -34,6 +54,14 @@ spec:
         kubernetes.io/arch: amd64
       securityContext:
         {{- toYaml $podSecurity | nindent 8 }}
+      {{- $init := list }}
+      {{- range $sink, $_ := .Values.workers }}
+      {{- $init = concat $init (get $.Values.workerInitContainers $sink | default list) }}
+      {{- end }}
+      {{- with $init }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: event-relay
           image: {{ .Values.image | quote }}
@@ -49,10 +77,14 @@ spec:
             - secretRef:
                 name: {{ required "ingest needs a configuration Secret name" .Values.ingest.configSecret | quote }}
           env:
-            - name: ANALYTICS_KAFKA_BOOTSTRAP_SERVERS
-              value: {{ $bootstrap | quote }}
-            - name: ANALYTICS_KAFKA_TOPIC
-              value: {{ $topic | quote }}
+            - name: ANALYTICS_WAL_DIR
+              value: {{ $walDir | quote }}
+            - name: ANALYTICS_WAL_MAX_BYTES
+              value: {{ .Values.wal.maxBytes | quote }}
+            - name: ANALYTICS_WAL_SYNC
+              value: {{ .Values.wal.sync | quote }}
+            - name: ANALYTICS_WAL_CONSUMERS
+              value: {{ keys .Values.workers | sortAlpha | join " " | quote }}
             {{- with .Values.logLevel }}
             - name: RUST_LOG
               value: {{ . | quote }}
@@ -71,45 +103,9 @@ spec:
             httpGet:
               path: /health
               port: http
-{{- if .Values.workers }}
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: {{ .Release.Name }}-delivery
-  labels:
-    {{- include "event-relay.labels" (dict "root" $ "component" "delivery") | nindent 4 }}
-spec:
-  replicas: {{ .Values.delivery.replicas }}
-  selector:
-    matchLabels:
-      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 6 }}
-  template:
-    metadata:
-      labels:
-        {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 8 }}
-    spec:
-      automountServiceAccountToken: false
-      nodeSelector:
-        kubernetes.io/arch: amd64
-      securityContext:
-        {{- toYaml $podSecurity | nindent 8 }}
-      topologySpreadConstraints:
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: ScheduleAnyway
-          labelSelector:
-            matchLabels:
-              {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 14 }}
-      {{- $init := list }}
-      {{- range $sink, $_ := .Values.workers }}
-      {{- $init = concat $init (get $.Values.workerInitContainers $sink | default list) }}
-      {{- end }}
-      {{- with $init }}
-      initContainers:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      containers:
+          volumeMounts:
+            - name: wal
+              mountPath: {{ $walDir }}
         {{- range $sink, $secret := .Values.workers }}
         - name: {{ $sink }}
           image: {{ $.Values.image | quote }}
@@ -125,30 +121,18 @@ spec:
             - secretRef:
                 name: {{ required (printf "%s needs a configuration Secret name" $sink) $secret | quote }}
           env:
-            - name: ANALYTICS_KAFKA_BOOTSTRAP_SERVERS
-              value: {{ $bootstrap | quote }}
-            - name: ANALYTICS_KAFKA_TOPIC
-              value: {{ $topic | quote }}
-            - name: ANALYTICS_DELIVERY_GROUP
-              value: {{ printf "%s-%s" $.Release.Name $sink | quote }}
+            - name: ANALYTICS_WAL_DIR
+              value: {{ $walDir | quote }}
             {{- with $.Values.logLevel }}
             - name: RUST_LOG
               value: {{ . | quote }}
             {{- end }}
           args: [deliver, {{ $sink | quote }}]
+          volumeMounts:
+            - name: wal
+              mountPath: {{ $walDir }}
         {{- end }}
-{{- if gt (int .Values.delivery.replicas) 1 }}
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: {{ .Release.Name }}-delivery
-  labels:
-    {{- include "event-relay.labels" (dict "root" $ "component" "delivery") | nindent 4 }}
-spec:
-  minAvailable: 1
-  selector:
-    matchLabels:
-      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 6 }}
-{{- end }}
-{{- end }}
+      volumes:
+        - name: wal
+          persistentVolumeClaim:
+            claimName: {{ .Release.Name }}-wal

@@ -35,7 +35,7 @@ jobs:
             printf '%s\n' "$response" >&2
             exit 1
           fi
-          helm lint "$chart" --set-string kafka.bootstrapServers=kafka:9092
+          helm lint "$chart"
           helm package "$chart" --destination "$RUNNER_TEMP"
           helm push "$RUNNER_TEMP/event-relay-$version.tgz" "$registry"
       - name: Trigger the Renovate run that deploys this release
