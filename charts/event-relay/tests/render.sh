@@ -43,6 +43,7 @@ single=$(render --set replicas=1)
 check "no disruption budget for one pod" "0" "$(count 'kind: PodDisruptionBudget' <<<"$single")"
 check "replicas override" "1" "$(count '^  replicas: 5$' <<<"$(render --set replicas=5)")"
 check "each pod gets its own volume" "1" "$(count '^  volumeClaimTemplates:' <<<"$out")"
+check "claim template is fully specified, so Argo CD sees no drift" "2" "$(count '^    - apiVersion: v1$|^      kind: PersistentVolumeClaim$' <<<"$out")"
 check "no standalone volume claim" "0" "$(count '^kind: PersistentVolumeClaim' <<<"$out")"
 check "every container mounts the log volume" "3" "$(count 'mountPath: /var/lib/event-relay' <<<"$out")"
 check "ingest gates log cleanup on both sinks" "1" "$(count 'value: "clickhouse mixpanel"' <<<"$out")"
