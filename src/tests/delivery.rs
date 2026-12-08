@@ -237,6 +237,92 @@ async fn mixpanel_filters_bots_and_emits_replayable_identify_events() -> Result<
     Ok(())
 }
 
+/// Needs neither Kafka nor ClickHouse: synced acknowledgements survive an ingest restart, and a
+/// restarted worker resumes at its cursor without redelivering or skipping.
+#[tokio::test]
+async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Result<()> {
+    let state = Arc::new(Mock {
+        clickhouse: String::new(),
+        lost_insert_response: AtomicBool::new(false),
+        rejected_insert: AtomicU16::new(0),
+        mixpanel_mode: AtomicU8::new(2),
+        requests: Mutex::new(Vec::new()),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = Router::new()
+        .route("/{route}", post(mixpanel))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let mix = || {
+        Ok::<_, anyhow::Error>(Sink::Mixpanel(Mixpanel::new(
+            &url,
+            "local-no-clickhouse".into(),
+            "local-token".into(),
+            ("api".into(), "test".into()),
+            "organizationId".into(),
+        )?))
+    };
+    let track = |id: &str| json!({"type":"track","event":"[test]ack","userId":"u","messageId":id});
+    let dir = crate::wal::scratch("no-clickhouse");
+
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()], true)?;
+    for id in ["m1", "m2", "m3"] {
+        append(&log, "app", vec![track(id)]).await?;
+    }
+    drop(log);
+    let mut reader = Reader::new(&dir, Reader::oldest(&dir)?);
+    let mut stored = 0;
+    while reader.next()?.is_some() {
+        stored += 1;
+    }
+    assert_eq!(
+        stored, 3,
+        "every acknowledged record must be on disk after the ingest process is gone"
+    );
+
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()], true)?;
+    for id in ["m4", "m5"] {
+        append(&log, "app", vec![track(id)]).await?;
+    }
+    let worker = prepare(&dir, "mixpanel", mix()?);
+    wait(&dir, "mixpanel", 5).await?;
+    worker.abort();
+    let _ = worker.await;
+
+    for id in ["m6", "m7"] {
+        append(&log, "app", vec![track(id)]).await?;
+    }
+    let worker = prepare(&dir, "mixpanel", mix()?);
+    wait(&dir, "mixpanel", 7).await?;
+    worker.abort();
+    server.abort();
+
+    let mut delivered: Vec<String> = state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(route, _)| route == "import")
+        .flat_map(|(_, body)| body.as_array().unwrap().clone())
+        .map(|event| {
+            event["properties"]["$insert_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        delivered.len(),
+        7,
+        "a clean restart neither skips nor redelivers"
+    );
+    delivered.sort();
+    delivered.dedup();
+    assert_eq!(delivered.len(), 7, "all seven events are distinct");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires isolated ClickHouse"]
 async fn json_payload_accepts_open_ended_events() -> Result<()> {
