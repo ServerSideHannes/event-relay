@@ -223,14 +223,11 @@ impl Mixpanel {
         }
         let url = self.url.join("/import").context("invalid import URL")?;
         let response = json_reply(
-            accepted(
-                self.client
-                    .post(url)
-                    .query(&[("strict", "1"), ("project_id", self.project_id.as_str())])
-                    .basic_auth(&self.auth.0, Some(&self.auth.1))
-                    .json(batch),
-            )
-            .await?,
+            self.client
+                .post(url)
+                .query(&[("strict", "1"), ("project_id", self.project_id.as_str())])
+                .basic_auth(&self.auth.0, Some(&self.auth.1))
+                .json(batch),
         )
         .await?;
         if response["num_records_imported"].as_u64() != Some(batch.len() as u64)
@@ -249,13 +246,10 @@ impl Mixpanel {
             .join(&format!("/{route}"))
             .context("invalid profile URL")?;
         let response = json_reply(
-            accepted(
-                self.client
-                    .post(url)
-                    .query(&[("verbose", "1"), ("ip", "0")])
-                    .json(&batch),
-            )
-            .await?,
+            self.client
+                .post(url)
+                .query(&[("verbose", "1"), ("ip", "0")])
+                .json(&batch),
         )
         .await?;
         if response["status"].as_i64() != Some(1) {
@@ -278,8 +272,9 @@ fn is_bot(event: &Event) -> bool {
         .any(|keyword| ua.contains(keyword))
 }
 
-async fn json_reply(response: reqwest::Response) -> DeliveryResult<Value> {
-    response
+async fn json_reply(request: reqwest::RequestBuilder) -> DeliveryResult<Value> {
+    accepted(request)
+        .await?
         .json()
         .await
         .map_err(|_| Failure::Retry("unreadable Mixpanel response", None))

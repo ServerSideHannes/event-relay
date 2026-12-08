@@ -20,6 +20,10 @@ const SOURCES: &str = r#"[
     {"id":"website", "key":"test-website:test-secret", "client":"browser"}
 ]"#;
 
+async fn status(request: reqwest::RequestBuilder) -> Result<StatusCode> {
+    Ok(request.send().await?.status())
+}
+
 async fn replay(dir: &Path, count: usize) -> Result<Vec<Value>> {
     let mut reader = Reader::new(dir, Reader::oldest(dir)?);
     let mut result = Vec::new();
@@ -80,7 +84,7 @@ async fn ingest_contract() -> Result<()> {
             .basic_auth("test-server", Some(""))
             .json(&payload)
     };
-    assert_eq!(ready().send().await?.status(), StatusCode::OK);
+    assert_eq!(status(ready()).await?, StatusCode::OK);
 
     let preflight = client
         .request(reqwest::Method::OPTIONS, format!("{endpoint}/api/s/track"))
@@ -99,45 +103,33 @@ async fn ingest_contract() -> Result<()> {
     let etag = sdk.headers()["etag"].clone();
     assert_eq!(sdk.bytes().await?, script);
     assert_eq!(
-        client
-            .get(format!("{endpoint}/p.js"))
-            .header("if-none-match", etag)
-            .send()
-            .await?
-            .status(),
+        status(
+            client
+                .get(format!("{endpoint}/p.js"))
+                .header("if-none-match", etag)
+        )
+        .await?,
         StatusCode::NOT_MODIFIED
     );
 
     assert_eq!(
-        send("track", "test-invalid", json!({"event":"refused"}))
-            .send()
-            .await?
-            .status(),
+        status(send("track", "test-invalid", json!({"event":"refused"}))).await?,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        send("track", "test-server", json!({"event":"refused"}))
-            .send()
-            .await?
-            .status(),
+        status(send("track", "test-server", json!({"event":"refused"}))).await?,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        batch(json!({"batch":[{"type":"track","event":"not accepted"},{"type":"bad"}]}))
-            .send()
-            .await?
-            .status(),
+        status(batch(
+            json!({"batch":[{"type":"track","event":"not accepted"},{"type":"bad"}]})
+        ))
+        .await?,
         StatusCode::BAD_REQUEST
     );
+    let too_large = json!({"event": "too large", "properties":{"blob":"o".repeat(MAX_BODY_BYTES)}});
     assert_eq!(
-        send(
-            "track",
-            "test-browser",
-            json!({"event": "too large", "properties":{"blob":"o".repeat(MAX_BODY_BYTES)}})
-        )
-        .send()
-        .await?
-        .status(),
+        status(send("track", "test-browser", too_large)).await?,
         StatusCode::PAYLOAD_TOO_LARGE
     );
 

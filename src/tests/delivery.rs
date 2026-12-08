@@ -111,6 +111,34 @@ async fn sql(url: &str, query: &str) -> Result<String> {
     Ok(contents.trim().to_owned())
 }
 
+/// Serves a fake Mixpanel on every route, and on `/clickhouse` a proxy to `upstream`.
+async fn serve_mock(upstream: String, mode: u8) -> Result<(Arc<Mock>, String, JoinHandle<()>)> {
+    let state = Arc::new(Mock {
+        clickhouse: upstream,
+        lost_insert_response: AtomicBool::new(false),
+        mixpanel_mode: AtomicU8::new(mode),
+        requests: Mutex::new(Vec::new()),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let app = Router::new()
+        .route("/clickhouse", post(clickhouse))
+        .route("/{route}", post(mixpanel))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Ok((state, url, server))
+}
+
+fn mixpanel_sink(url: &str, project: &str) -> Result<Mixpanel> {
+    Mixpanel::new(
+        url,
+        project.into(),
+        "local-token".into(),
+        ("api".into(), "test".into()),
+        "organizationId".into(),
+    )
+}
+
 fn prepare(dir: &Path, name: &str, sink: Sink) -> JoinHandle<Result<()>> {
     let (dir, name) = (dir.to_owned(), name.to_owned());
     tokio::spawn(async move {
@@ -175,24 +203,8 @@ const SCHEMA: &str = r#"
 
 #[tokio::test]
 async fn mixpanel_filters_bots_and_emits_replayable_identify_events() -> Result<()> {
-    let state = Arc::new(Mock {
-        clickhouse: String::new(),
-        lost_insert_response: AtomicBool::new(false),
-        mixpanel_mode: AtomicU8::new(2),
-        requests: Mutex::new(Vec::new()),
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let sink = Mixpanel::new(
-        &format!("http://{}", listener.local_addr()?),
-        "local-identify".into(),
-        "local-token".into(),
-        ("api".into(), "test".into()),
-        "organizationId".into(),
-    )?;
-    let server = Router::new()
-        .route("/{route}", post(mixpanel))
-        .with_state(state.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let (state, url, server) = serve_mock(String::new(), 2).await?;
+    let sink = mixpanel_sink(&url, "local-identify")?;
     let events = [
         json!({"type":"track","context":{"userAgent":"Mozilla HEADLESS browser"}}),
         json!({"type":"identify","userId":"fixture-user","anonymousId":"fixture-device",
@@ -231,27 +243,8 @@ async fn mixpanel_filters_bots_and_emits_replayable_identify_events() -> Result<
 /// restarted worker resumes at its cursor without redelivering or skipping.
 #[tokio::test]
 async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Result<()> {
-    let state = Arc::new(Mock {
-        clickhouse: String::new(),
-        lost_insert_response: AtomicBool::new(false),
-        mixpanel_mode: AtomicU8::new(2),
-        requests: Mutex::new(Vec::new()),
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let server = Router::new()
-        .route("/{route}", post(mixpanel))
-        .with_state(state.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-    let mix = || {
-        Ok::<_, anyhow::Error>(Sink::Mixpanel(Mixpanel::new(
-            &url,
-            "local-no-clickhouse".into(),
-            "local-token".into(),
-            ("api".into(), "test".into()),
-            "organizationId".into(),
-        )?))
-    };
+    let (state, url, server) = serve_mock(String::new(), 2).await?;
+    let mix = || mixpanel_sink(&url, "local-no-clickhouse").map(Sink::Mixpanel);
     let track = |id: &str| json!({"type":"track","event":"[test]ack","userId":"u","messageId":id});
     let dir = crate::wal::scratch("no-clickhouse");
 
@@ -407,19 +400,7 @@ async fn local_delivery_contract() -> Result<()> {
     let dir = crate::wal::scratch("delivery");
     let warehouse_cursor = "clickhouse".to_owned();
     let mixpanel_cursor = "mixpanel".to_owned();
-    let state = Arc::new(Mock {
-        clickhouse: ch.clone(),
-        lost_insert_response: AtomicBool::new(false),
-        mixpanel_mode: AtomicU8::new(0),
-        requests: Mutex::new(Vec::new()),
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let server = Router::new()
-        .route("/clickhouse", post(clickhouse))
-        .route("/{route}", post(mixpanel))
-        .with_state(state.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let (state, url, server) = serve_mock(ch.clone(), 0).await?;
 
     for table in ["events", "replay"] {
         sql(&ch, &format!("CREATE TABLE default.{table} ({SCHEMA}) ENGINE = ReplacingMergeTree ORDER BY (timestamp, message_id)")).await?;
@@ -433,15 +414,7 @@ async fn local_delivery_contract() -> Result<()> {
             None,
         )?))
     };
-    let mix = |project: &str| {
-        Ok::<_, anyhow::Error>(Sink::Mixpanel(Mixpanel::new(
-            &url,
-            project.into(),
-            "local-token".into(),
-            ("api".into(), "test".into()),
-            "organizationId".into(),
-        )?))
-    };
+    let mix = |project: &str| mixpanel_sink(&url, project).map(Sink::Mixpanel);
     let stream = Wal::open(&dir, u64::MAX, vec![])?;
     append(
         &stream,

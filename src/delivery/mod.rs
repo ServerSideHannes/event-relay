@@ -205,11 +205,14 @@ fn suffixed(path: &Path, extension: &str) -> PathBuf {
 impl Cursor {
     fn open(dir: &Path, name: &str, fresh: Position) -> Result<Self> {
         let path = dir.join(format!("{name}.cursor"));
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(suffixed(&path, ".lock"))?;
+        let open = |path| {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+        };
+        let lock = open(suffixed(&path, ".lock"))?;
         lock.try_lock().context("cursor already in use")?;
         let (mut pos, mut unsynced) = match fs::read(&path) {
             Ok(raw) => (
@@ -227,11 +230,7 @@ impl Cursor {
         {
             (pos, unsynced) = (live, 1);
         }
-        let live = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(live_path)?;
+        let live = open(live_path)?;
         Ok(Self {
             path,
             live,
