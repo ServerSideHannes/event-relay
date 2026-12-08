@@ -16,6 +16,9 @@ ingest:
   configMap: ""
   corsOrigins: ""
 
+stream:
+  tokenSecret: ""
+
 workers: {}
 workerConfigMaps: {}
 workerInitContainers: {}

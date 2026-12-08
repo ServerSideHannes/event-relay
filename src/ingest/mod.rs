@@ -1,6 +1,7 @@
 mod http;
+pub(crate) mod stream;
 
-use std::{env, path::Path, sync::Arc, time::Duration};
+use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -39,19 +40,21 @@ pub(super) async fn serve() -> Result<()> {
         .split_whitespace()
         .map(str::parse)
         .collect::<Result<Vec<HeaderValue>, _>>()?;
+    let wal_dir = PathBuf::from(env::var("ANALYTICS_WAL_DIR")?);
+    let consumers: Vec<String> = env::var("ANALYTICS_WAL_CONSUMERS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
     let wal = Wal::open(
-        Path::new(&env::var("ANALYTICS_WAL_DIR")?),
+        &wal_dir,
         env::var("ANALYTICS_WAL_MAX_BYTES")
             .ok()
             .map(|value| value.parse())
             .transpose()
             .context("invalid ANALYTICS_WAL_MAX_BYTES")?
             .unwrap_or(DEFAULT_WAL_MAX_BYTES),
-        env::var("ANALYTICS_WAL_CONSUMERS")
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect(),
+        consumers.clone(),
         !env::var("ANALYTICS_WAL_SYNC").is_ok_and(|value| value == "false"),
     )?;
     let trusted_proxies = env::var("ANALYTICS_TRUSTED_PROXIES")
@@ -71,6 +74,21 @@ pub(super) async fn serve() -> Result<()> {
         trusted_proxies = trusted_proxies.len(),
         "ingest configured"
     );
+    if let Ok(bind) = env::var("ANALYTICS_STREAM_BIND") {
+        let token = env::var("ANALYTICS_STREAM_TOKEN").unwrap_or_default();
+        anyhow::ensure!(
+            !token.is_empty(),
+            "ANALYTICS_STREAM_TOKEN is required when ANALYTICS_STREAM_BIND is set"
+        );
+        let listener = TcpListener::bind(bind).await?;
+        tracing::info!(addr = %listener.local_addr()?, consumers = ?consumers, "stream listening");
+        let router = stream::router(wal_dir, token, consumers);
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                tracing::error!(%error, "stream server stopped");
+            }
+        });
+    }
     let router = app(wal, sources, script.into(), origins, trusted_proxies);
     let bind = env::var("ANALYTICS_BIND").unwrap_or_else(|_| "127.0.0.1:3049".into());
     let listener = TcpListener::bind(bind).await?;

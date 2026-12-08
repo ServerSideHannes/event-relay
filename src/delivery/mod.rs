@@ -1,5 +1,6 @@
 pub(crate) mod clickhouse;
 pub(crate) mod mixpanel;
+pub(crate) mod remote;
 
 use std::{
     collections::BTreeSet,
@@ -209,7 +210,19 @@ pub async fn from_env(kinds: &[String]) -> Result<()> {
             sink,
         });
     }
-    run_all(Path::new(&env::var("ANALYTICS_WAL_DIR")?), workers).await
+    match env::var("ANALYTICS_INGEST_URLS") {
+        Ok(urls) => {
+            let peers: Vec<String> = urls
+                .split_whitespace()
+                .map(|url| url.trim_end_matches('/').to_owned())
+                .collect();
+            ensure!(!peers.is_empty(), "ANALYTICS_INGEST_URLS is empty");
+            let token = env::var("ANALYTICS_STREAM_TOKEN")
+                .context("ANALYTICS_STREAM_TOKEN is required with ANALYTICS_INGEST_URLS")?;
+            remote::pull_all(peers, token, workers).await
+        }
+        Err(_) => run_all(Path::new(&env::var("ANALYTICS_WAL_DIR")?), workers).await,
+    }
 }
 
 /// Runs each sink as its own task with its own cursor and retry loop, so one sink's outage never
@@ -252,10 +265,10 @@ const SYNC_EVERY: u32 = 32;
 const SYNC_AFTER: Duration = Duration::from_millis(100);
 const LIVE_SIZE: usize = 128;
 
-struct Cursor {
+pub(crate) struct Cursor {
     path: PathBuf,
     live: File,
-    pos: Position,
+    pub(crate) pos: Position,
     unsynced: u32,
     synced_at: Instant,
     _lock: File,
@@ -268,7 +281,7 @@ fn suffixed(path: &Path, extension: &str) -> PathBuf {
 }
 
 impl Cursor {
-    fn open(dir: &Path, name: &str, fresh: Position) -> Result<Self> {
+    pub(crate) fn open(dir: &Path, name: &str, fresh: Position) -> Result<Self> {
         let path = dir.join(format!("{name}.cursor"));
         let lock = OpenOptions::new()
             .write(true)
@@ -307,7 +320,7 @@ impl Cursor {
         })
     }
 
-    fn advance(&mut self, pos: Position) -> Result<()> {
+    pub(crate) fn advance(&mut self, pos: Position) -> Result<()> {
         self.pos = pos;
         let mut line = serde_json::to_vec(&pos)?;
         line.resize(LIVE_SIZE, b' ');
@@ -319,7 +332,7 @@ impl Cursor {
         Ok(())
     }
 
-    fn sync(&mut self) -> Result<()> {
+    pub(crate) fn sync(&mut self) -> Result<()> {
         if self.unsynced == 0 {
             return Ok(());
         }
@@ -365,7 +378,6 @@ async fn deliver(
     sources: &BTreeSet<String>,
     sink: &Sink,
 ) -> Result<()> {
-    let sink_name = sink.name();
     let mut idle = 0_u32;
     loop {
         let at = reader.position();
@@ -377,66 +389,80 @@ async fn deliver(
         };
         idle = 0;
         let at = format!("{}:{}", at.segment, at.offset);
-        let record: Record = serde_json::from_slice(&payload)
-            .with_context(|| format!("invalid log record at {at}"))?;
-        ensure!(record.version == 1, "unsupported record version at {at}");
-        if sources.contains(&record.source) {
-            let producer = record.producer();
-            let mut backoff = Duration::from_millis(250);
-            let mut attempts = 0u32;
-            loop {
-                match sink.deliver(&record.events).await {
-                    Ok(counts) => {
-                        if attempts > 0 {
-                            tracing::info!(
-                                at,
-                                sink = sink_name,
-                                producer,
-                                attempts,
-                                "delivery recovered"
-                            );
-                        }
-                        tracing::debug!(
-                            at,
-                            sink = sink_name,
-                            source = %record.source,
-                            producer,
-                            processed = record.events.len(),
-                            written = counts.written,
-                            bot_filtered = counts.bot_filtered,
-                            profile_updates = counts.profile_updates,
-                            unmapped_fields = counts.unmapped_fields,
-                            "delivered"
-                        );
-                        break;
-                    }
-                    Err(Failure::Retry(reason, retry_after)) => {
-                        attempts += 1;
-                        let delay = backoff.max(retry_after.unwrap_or_default());
-                        tracing::warn!(
-                            at,
-                            sink = sink_name,
-                            source = %record.source,
-                            producer,
-                            attempts,
-                            reason,
-                            ?delay,
-                            "delivery failed, retrying"
-                        );
-                        cursor.sync()?;
-                        sleep(delay).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
-                    }
-                    Err(Failure::Stop(error)) => {
-                        return Err(error.context(format!("delivery stopped at {at} (sink={sink_name}, source={}, producer={producer})", record.source)));
-                    }
-                }
-            }
-        } else {
-            tracing::trace!(at, source = %record.source, "skipped record for unconfigured source");
-        }
+        deliver_record(sink, sources, &payload, &at, || cursor.sync()).await?;
         cursor.advance(reader.position())?;
     }
+}
+
+/// Parses one log record and delivers it to `sink`, retrying until the sink accepts it. `on_retry`
+/// runs before each wait so a caller can checkpoint progress while a sink is down.
+pub(crate) async fn deliver_record(
+    sink: &Sink,
+    sources: &BTreeSet<String>,
+    payload: &[u8],
+    at: &str,
+    mut on_retry: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let sink_name = sink.name();
+    let record: Record =
+        serde_json::from_slice(payload).with_context(|| format!("invalid log record at {at}"))?;
+    ensure!(record.version == 1, "unsupported record version at {at}");
+    if sources.contains(&record.source) {
+        let producer = record.producer();
+        let mut backoff = Duration::from_millis(250);
+        let mut attempts = 0u32;
+        loop {
+            match sink.deliver(&record.events).await {
+                Ok(counts) => {
+                    if attempts > 0 {
+                        tracing::info!(
+                            at,
+                            sink = sink_name,
+                            producer,
+                            attempts,
+                            "delivery recovered"
+                        );
+                    }
+                    tracing::debug!(
+                        at,
+                        sink = sink_name,
+                        source = %record.source,
+                        producer,
+                        processed = record.events.len(),
+                        written = counts.written,
+                        bot_filtered = counts.bot_filtered,
+                        profile_updates = counts.profile_updates,
+                        unmapped_fields = counts.unmapped_fields,
+                        "delivered"
+                    );
+                    break;
+                }
+                Err(Failure::Retry(reason, retry_after)) => {
+                    attempts += 1;
+                    let delay = backoff.max(retry_after.unwrap_or_default());
+                    tracing::warn!(
+                        at,
+                        sink = sink_name,
+                        source = %record.source,
+                        producer,
+                        attempts,
+                        reason,
+                        ?delay,
+                        "delivery failed, retrying"
+                    );
+                    on_retry()?;
+                    sleep(delay).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+                Err(Failure::Stop(error)) => {
+                    return Err(error.context(format!("delivery stopped at {at} (sink={sink_name}, source={}, producer={producer})", record.source)));
+                }
+            }
+        }
+    } else {
+        tracing::trace!(at, source = %record.source, "skipped record for unconfigured source");
+    }
+    Ok(())
 }
 
 pub fn text<'a>(event: &'a Event, key: &str) -> Option<&'a str> {

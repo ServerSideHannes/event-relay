@@ -11,6 +11,10 @@
 {{- $podSecurity := dict "runAsNonRoot" true "runAsUser" 65532 "runAsGroup" 65532 "fsGroup" 65532 "seccompProfile" (dict "type" "RuntimeDefault") }}
 {{- $containerSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
 {{- $walDir := "/var/lib/event-relay" }}
+{{- $tokenSecret := "" }}
+{{- if .Values.workers }}
+{{- $tokenSecret = required "stream.tokenSecret is required when workers are enabled" .Values.stream.tokenSecret }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -27,6 +31,11 @@ spec:
     - name: http
       port: 3049
       targetPort: http
+    {{- if .Values.workers }}
+    - name: stream
+      port: 3050
+      targetPort: stream
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -61,14 +70,6 @@ spec:
           labelSelector:
             matchLabels:
               {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 14 }}
-      {{- $init := list }}
-      {{- range $sink, $_ := .Values.workers }}
-      {{- $init = concat $init (get $.Values.workerInitContainers $sink | default list) }}
-      {{- end }}
-      {{- with $init }}
-      initContainers:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
       containers:
         - name: event-relay
           image: {{ .Values.image | quote }}
@@ -98,9 +99,22 @@ spec:
             {{- end }}
             - name: ANALYTICS_CORS_ORIGINS
               value: {{ .Values.ingest.corsOrigins | quote }}
+            {{- if .Values.workers }}
+            - name: ANALYTICS_STREAM_BIND
+              value: "0.0.0.0:3050"
+            - name: ANALYTICS_STREAM_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $tokenSecret | quote }}
+                  key: ANALYTICS_STREAM_TOKEN
+            {{- end }}
           ports:
             - name: http
               containerPort: 3049
+            {{- if .Values.workers }}
+            - name: stream
+              containerPort: 3050
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /ready
@@ -119,34 +133,6 @@ spec:
           volumeMounts:
             - name: wal
               mountPath: {{ $walDir }}
-        {{- if .Values.workers }}
-        - name: delivery
-          image: {{ .Values.image | quote }}
-          securityContext:
-            {{- toYaml $containerSecurity | nindent 12 }}
-          resources:
-            {{- toYaml .Values.resources | nindent 12 }}
-          envFrom:
-            {{- range $sink, $secret := .Values.workers }}
-            {{- with get $.Values.workerConfigMaps $sink }}
-            - configMapRef:
-                name: {{ . | quote }}
-            {{- end }}
-            - secretRef:
-                name: {{ required (printf "%s needs a configuration Secret name" $sink) $secret | quote }}
-            {{- end }}
-          env:
-            - name: ANALYTICS_WAL_DIR
-              value: {{ $walDir | quote }}
-            {{- with .Values.logLevel }}
-            - name: RUST_LOG
-              value: {{ . | quote }}
-            {{- end }}
-          args: [deliver{{ range $sink, $_ := .Values.workers }}, {{ $sink | quote }}{{ end }}]
-          volumeMounts:
-            - name: wal
-              mountPath: {{ $walDir }}
-        {{- end }}
   volumeClaimTemplates:
     - apiVersion: v1
       kind: PersistentVolumeClaim
@@ -179,4 +165,67 @@ spec:
   selector:
     matchLabels:
       {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 6 }}
+{{- end }}
+{{- if .Values.workers }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-delivery
+  labels:
+    {{- include "event-relay.labels" (dict "root" $ "component" "delivery") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "event-relay.selectorLabels" (dict "root" $ "component" "delivery") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        {{- toYaml $podSecurity | nindent 8 }}
+      {{- $init := list }}
+      {{- range $sink, $_ := .Values.workers }}
+      {{- $init = concat $init (get $.Values.workerInitContainers $sink | default list) }}
+      {{- end }}
+      {{- with $init }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: delivery
+          image: {{ .Values.image | quote }}
+          securityContext:
+            {{- toYaml $containerSecurity | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          envFrom:
+            {{- range $sink, $secret := .Values.workers }}
+            {{- with get $.Values.workerConfigMaps $sink }}
+            - configMapRef:
+                name: {{ . | quote }}
+            {{- end }}
+            - secretRef:
+                name: {{ required (printf "%s needs a configuration Secret name" $sink) $secret | quote }}
+            {{- end }}
+          env:
+            - name: ANALYTICS_INGEST_URLS
+              value: {{ range $i := until (int .Values.replicas) }}{{ if $i }} {{ end }}{{ printf "http://%s-ingest-%d.%s-ingest-pods:3050" $.Release.Name $i $.Release.Name }}{{ end }}
+            - name: ANALYTICS_STREAM_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $tokenSecret | quote }}
+                  key: ANALYTICS_STREAM_TOKEN
+            {{- with .Values.logLevel }}
+            - name: RUST_LOG
+              value: {{ . | quote }}
+            {{- end }}
+          args: [deliver{{ range $sink, $_ := .Values.workers }}, {{ $sink | quote }}{{ end }}]
 {{- end }}

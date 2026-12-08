@@ -2,7 +2,7 @@ apiVersion: v2
 name: event-relay
 description: Event collection and delivery through a local write-ahead log
 type: application
-version: 0.6.0
+version: 0.7.0
 appVersion: "0.1.0"
 home: https://github.com/ServerSideHannes/event-relay
 sources:

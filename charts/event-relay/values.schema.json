@@ -53,6 +53,14 @@
         }
       }
     },
+    "stream": {
+      "type": "object",
+      "properties": {
+        "tokenSecret": {
+          "type": "string"
+        }
+      }
+    },
     "workers": {
       "type": "object",
       "propertyNames": {

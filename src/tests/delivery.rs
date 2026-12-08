@@ -323,28 +323,40 @@ async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Resul
     Ok(())
 }
 
+async fn mock_mixpanel(mode: u8) -> Result<(Arc<Mock>, String, JoinHandle<()>)> {
+    let state = Arc::new(Mock {
+        clickhouse: String::new(),
+        lost_insert_response: AtomicBool::new(false),
+        rejected_insert: AtomicU16::new(0),
+        mixpanel_mode: AtomicU8::new(mode),
+        requests: Mutex::new(Vec::new()),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let app = Router::new()
+        .route("/{route}", post(mixpanel))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Ok((state, url, server))
+}
+
+fn imported(state: &Mock) -> usize {
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(route, _)| route == "import")
+        .flat_map(|(_, body)| body.as_array().unwrap().clone())
+        .count()
+}
+
 /// One process runs two sinks: while one is down the other keeps delivering, and once it recovers
 /// it catches up from its own cursor without the healthy sink seeing any duplicate.
 #[tokio::test]
 async fn one_sink_outage_does_not_stall_the_other() -> Result<()> {
-    let serve = |mode: u8| async move {
-        let state = Arc::new(Mock {
-            clickhouse: String::new(),
-            lost_insert_response: AtomicBool::new(false),
-            rejected_insert: AtomicU16::new(0),
-            mixpanel_mode: AtomicU8::new(mode),
-            requests: Mutex::new(Vec::new()),
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let app = Router::new()
-            .route("/{route}", post(mixpanel))
-            .with_state(state.clone());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Ok::<_, anyhow::Error>((state, url, server))
-    };
-    let (down, down_url, down_server) = serve(0).await?;
-    let (up, up_url, up_server) = serve(2).await?;
+    let (down, down_url, down_server) = mock_mixpanel(0).await?;
+    let (up, up_url, up_server) = mock_mixpanel(2).await?;
     let sink = |url: &str| {
         Ok::<_, anyhow::Error>(Sink::Mixpanel(Mixpanel::new(
             url,
@@ -390,16 +402,6 @@ async fn one_sink_outage_does_not_stall_the_other() -> Result<()> {
     down_server.abort();
     up_server.abort();
 
-    let imported = |state: &Mock| {
-        state
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(route, _)| route == "import")
-            .flat_map(|(_, body)| body.as_array().unwrap().clone())
-            .count()
-    };
     assert_eq!(
         imported(&up),
         5,
@@ -407,6 +409,93 @@ async fn one_sink_outage_does_not_stall_the_other() -> Result<()> {
     );
     assert!(
         imported(&down) >= 5,
+        "the recovered sink received every event"
+    );
+    Ok(())
+}
+
+/// Workers with no storage pull from the ingest pod, which keeps the log and their cursors: one
+/// sink's outage holds back only that sink, a restarted worker neither skips nor repeats, and the
+/// stream refuses callers without the token.
+#[tokio::test]
+async fn pulled_delivery_is_isolated_per_sink_and_survives_worker_restarts() -> Result<()> {
+    let (down, down_url, down_server) = mock_mixpanel(0).await?;
+    let (up, up_url, up_server) = mock_mixpanel(2).await?;
+    let dir = crate::wal::scratch("pull");
+    let consumers = vec!["down".to_owned(), "up".to_owned()];
+    let log = Wal::open(&dir, u64::MAX, consumers.clone(), true)?;
+    let track = |id: &str| json!({"type":"track","event":"[test]pull","userId":"u","messageId":id});
+    for id in ["p1", "p2", "p3", "p4", "p5"] {
+        append(&log, "app", vec![track(id)]).await?;
+    }
+    let stream = TcpListener::bind("127.0.0.1:0").await?;
+    let peer = format!("http://{}", stream.local_addr()?);
+    let router = crate::ingest::stream::router(dir.clone(), "secret".into(), consumers);
+    let stream = tokio::spawn(async move { axum::serve(stream, router).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let status = |path: &str, token: Option<&str>| {
+        let request = client.post(format!("{peer}{path}"));
+        let request = token.map_or(request.try_clone().unwrap(), |t| request.bearer_auth(t));
+        async move { request.send().await.map(|r| r.status().as_u16()) }
+    };
+    assert_eq!(status("/pull/up", None).await?, 401);
+    assert_eq!(status("/pull/up", Some("wrong")).await?, 401);
+    assert_eq!(status("/pull/other", Some("secret")).await?, 404);
+
+    let start = || {
+        let workers = ["down", "up"].map(|name| Worker {
+            name: name.into(),
+            sources: ["app".into()].into(),
+            sink: Sink::Mixpanel(
+                Mixpanel::new(
+                    if name == "down" { &down_url } else { &up_url },
+                    "local-pull".into(),
+                    "local-token".into(),
+                    ("api".into(), "test".into()),
+                    "organizationId".into(),
+                )
+                .unwrap(),
+            ),
+        });
+        tokio::spawn(delivery::remote::pull_all(
+            vec![peer.clone()],
+            "secret".into(),
+            workers.into(),
+        ))
+    };
+    let worker = start();
+    wait(&dir, "up", 5).await?;
+    assert!(
+        next(&dir, "down").is_none_or(|count| count == 0),
+        "the failing sink acknowledges nothing"
+    );
+    assert!(
+        !worker.is_finished(),
+        "retryable failures never end the worker"
+    );
+
+    worker.abort();
+    let _ = worker.await;
+    down.mixpanel_mode.store(2, Ordering::SeqCst);
+    for id in ["p6", "p7"] {
+        append(&log, "app", vec![track(id)]).await?;
+    }
+    let worker = start();
+    wait(&dir, "up", 7).await?;
+    wait(&dir, "down", 7).await?;
+    worker.abort();
+    stream.abort();
+    down_server.abort();
+    up_server.abort();
+
+    assert_eq!(
+        imported(&up),
+        7,
+        "a restarted worker neither skips nor repeats events"
+    );
+    assert!(
+        imported(&down) >= 7,
         "the recovered sink received every event"
     );
     Ok(())
