@@ -26,16 +26,6 @@
         "maxBytes": {
           "type": "string",
           "pattern": "^[0-9]+$"
-        },
-        "sync": {
-          "type": "string",
-          "enum": [
-            "true",
-            "false"
-          ]
-        },
-        "annotations": {
-          "type": "object"
         }
       }
     },
@@ -45,10 +35,10 @@
         "configSecret": {
           "type": "string"
         },
-        "configMap": {
+        "corsOrigins": {
           "type": "string"
         },
-        "corsOrigins": {
+        "trustedProxies": {
           "type": "string"
         }
       }
@@ -57,7 +47,6 @@
       "type": "object",
       "propertyNames": {
         "enum": [
-          "clickhouse-json",
           "clickhouse",
           "mixpanel"
         ]
@@ -73,41 +62,37 @@
         "type": "string"
       }
     },
-    "workerInitContainers": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "array",
-        "items": {
-          "type": "object"
-        }
-      }
-    },
     "ingress": {
       "type": "object",
       "properties": {
         "host": {
           "type": "string"
         },
-        "className": {
-          "type": "string"
-        },
         "tlsSecret": {
           "type": "string"
         },
-        "traefik": {
-          "type": "object",
-          "properties": {
-            "enabled": {
-              "type": "boolean"
-            },
-            "entryPoints": {
-              "type": "array",
-              "items": {
+        "entryPoints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "writeKeys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "origin": {
                 "type": "string"
               }
-            },
-            "writeKeyId": {
-              "type": "string"
             }
           }
         }

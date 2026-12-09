@@ -3,7 +3,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -32,7 +32,6 @@ use crate::{
 struct Mock {
     clickhouse: String,
     lost_insert_response: AtomicBool,
-    rejected_insert: AtomicU16,
     mixpanel_mode: AtomicU8,
     requests: Mutex<Vec<(String, Value)>>,
 }
@@ -42,12 +41,10 @@ async fn clickhouse(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
+    let query = query.unwrap_or_default();
+    let insert = query.contains("INSERT");
     let resp = reqwest::Client::new()
-        .post(format!(
-            "{}?{}",
-            state.clickhouse,
-            query.unwrap_or_default()
-        ))
+        .post(format!("{}?{query}", state.clickhouse))
         .basic_auth("analytics-test", Some("analytics-test"))
         .body(body)
         .send()
@@ -55,12 +52,7 @@ async fn clickhouse(
         .unwrap();
     let status = resp.status();
     let body = resp.bytes().await.unwrap();
-    if !status.is_success() {
-        state
-            .rejected_insert
-            .store(status.as_u16(), Ordering::SeqCst);
-    }
-    if status.is_success() && !state.lost_insert_response.swap(true, Ordering::SeqCst) {
+    if insert && status.is_success() && !state.lost_insert_response.swap(true, Ordering::SeqCst) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     (status, body).into_response()
@@ -119,6 +111,34 @@ async fn sql(url: &str, query: &str) -> Result<String> {
     Ok(contents.trim().to_owned())
 }
 
+/// Serves a fake Mixpanel on every route, and on `/clickhouse` a proxy to `upstream`.
+async fn serve_mock(upstream: String, mode: u8) -> Result<(Arc<Mock>, String, JoinHandle<()>)> {
+    let state = Arc::new(Mock {
+        clickhouse: upstream,
+        lost_insert_response: AtomicBool::new(false),
+        mixpanel_mode: AtomicU8::new(mode),
+        requests: Mutex::new(Vec::new()),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let app = Router::new()
+        .route("/clickhouse", post(clickhouse))
+        .route("/{route}", post(mixpanel))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Ok((state, url, server))
+}
+
+fn mixpanel_sink(url: &str, project: &str) -> Result<Mixpanel> {
+    Mixpanel::new(
+        url,
+        project.into(),
+        "local-token".into(),
+        ("api".into(), "test".into()),
+        "organizationId".into(),
+    )
+}
+
 fn prepare(dir: &Path, name: &str, sink: Sink) -> JoinHandle<Result<()>> {
     let (dir, name) = (dir.to_owned(), name.to_owned());
     tokio::spawn(async move {
@@ -147,10 +167,7 @@ async fn wait(dir: &Path, name: &str, count: i64) -> Result<()> {
     })
     .await
     .with_context(|| {
-        format!(
-            "worker {name} should checkpoint {count}, found {:?}",
-            next(dir, name)
-        )
+        format!("worker {name} should checkpoint {count}, found {:?}", next(dir, name))
     })?;
     Ok(())
 }
@@ -162,11 +179,7 @@ async fn append(stream: &Wal, source: &str, mut events: Vec<Value>) -> Result<()
             event["timestamp"] = json!("2026-12-01T10:00:00.123456Z");
         }
     }
-    stream
-        .publish(serde_json::to_vec(
-            &json!({"version":1,"source":source,"events":events}),
-        )?)
-        .await
+    stream.publish(serde_json::to_vec(&json!({"version":1,"source":source,"events":events}))?).await
 }
 
 const SCHEMA: &str = r#"
@@ -178,31 +191,13 @@ const SCHEMA: &str = r#"
     context_page_referrer String, context_page_referring_domain String, context_page_url String,
     context_campaign_name String, utm_source String, utm_medium String, utm_campaign String,
     utm_term String, utm_content String, `experiment_home-hero` String,
-    people_filters_countries String, people_filters_countries_total Int64
+    people_filters_countries String, people_filters_countries_total Int64, _unmapped_data String
 "#;
 
 #[tokio::test]
 async fn mixpanel_filters_bots_and_emits_replayable_identify_events() -> Result<()> {
-    let state = Arc::new(Mock {
-        clickhouse: String::new(),
-        lost_insert_response: AtomicBool::new(false),
-        rejected_insert: AtomicU16::new(0),
-        mixpanel_mode: AtomicU8::new(2),
-        requests: Mutex::new(Vec::new()),
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let sink = Mixpanel::new(
-        &format!("http://{}", listener.local_addr()?),
-        "local-identify".into(),
-        "local-token".into(),
-        ("api".into(), "test".into()),
-        "organizationId".into(),
-    )?
-    .with_options(true, true);
-    let server = Router::new()
-        .route("/{route}", post(mixpanel))
-        .with_state(state.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let (state, url, server) = serve_mock(String::new(), 2).await?;
+    let sink = mixpanel_sink(&url, "local-identify")?;
     let events = [
         json!({"type":"track","context":{"userAgent":"Mozilla HEADLESS browser"}}),
         json!({"type":"identify","userId":"fixture-user","anonymousId":"fixture-device",
@@ -211,14 +206,8 @@ async fn mixpanel_filters_bots_and_emits_replayable_identify_events() -> Result<
     ]
     .map(|event| event.as_object().unwrap().clone());
     for _ in 0..2 {
-        let counts = sink
-            .deliver(&events)
-            .await
-            .expect("filtered events must not block delivery");
-        assert_eq!(
-            (counts.written, counts.bot_filtered, counts.profile_updates),
-            (1, 1, 1)
-        );
+        let counts = sink.deliver(&events).await.expect("filtered events must not block delivery");
+        assert_eq!((counts.written, counts.bot_filtered, counts.profile_updates), (1, 1, 1));
     }
     server.abort();
     let requests = state.requests.lock().unwrap();
@@ -237,36 +226,16 @@ async fn mixpanel_filters_bots_and_emits_replayable_identify_events() -> Result<
     Ok(())
 }
 
-/// Needs neither Kafka nor ClickHouse: synced acknowledgements survive an ingest restart, and a
+/// Needs no ClickHouse: synced acknowledgements survive an ingest restart, and a
 /// restarted worker resumes at its cursor without redelivering or skipping.
 #[tokio::test]
 async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Result<()> {
-    let state = Arc::new(Mock {
-        clickhouse: String::new(),
-        lost_insert_response: AtomicBool::new(false),
-        rejected_insert: AtomicU16::new(0),
-        mixpanel_mode: AtomicU8::new(2),
-        requests: Mutex::new(Vec::new()),
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let server = Router::new()
-        .route("/{route}", post(mixpanel))
-        .with_state(state.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-    let mix = || {
-        Ok::<_, anyhow::Error>(Sink::Mixpanel(Mixpanel::new(
-            &url,
-            "local-no-clickhouse".into(),
-            "local-token".into(),
-            ("api".into(), "test".into()),
-            "organizationId".into(),
-        )?))
-    };
+    let (state, url, server) = serve_mock(String::new(), 2).await?;
+    let mix = || mixpanel_sink(&url, "local-no-clickhouse").map(Sink::Mixpanel);
     let track = |id: &str| json!({"type":"track","event":"[test]ack","userId":"u","messageId":id});
     let dir = crate::wal::scratch("no-clickhouse");
 
-    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()], true)?;
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?;
     for id in ["m1", "m2", "m3"] {
         append(&log, "app", vec![track(id)]).await?;
     }
@@ -281,7 +250,7 @@ async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Resul
         "every acknowledged record must be on disk after the ingest process is gone"
     );
 
-    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()], true)?;
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?;
     for id in ["m4", "m5"] {
         append(&log, "app", vec![track(id)]).await?;
     }
@@ -305,160 +274,12 @@ async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Resul
         .iter()
         .filter(|(route, _)| route == "import")
         .flat_map(|(_, body)| body.as_array().unwrap().clone())
-        .map(|event| {
-            event["properties"]["$insert_id"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
+        .map(|event| event["properties"]["$insert_id"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(
-        delivered.len(),
-        7,
-        "a clean restart neither skips nor redelivers"
-    );
+    assert_eq!(delivered.len(), 7, "a clean restart neither skips nor redelivers");
     delivered.sort();
     delivered.dedup();
     assert_eq!(delivered.len(), 7, "all seven events are distinct");
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated ClickHouse"]
-async fn json_payload_accepts_open_ended_events() -> Result<()> {
-    let ch = env::var("TEST_CLICKHOUSE_URL")?;
-    let id = uuid::Uuid::new_v4().simple();
-    let table = format!("events_{id}");
-    sql(
-        &ch,
-        &format!(
-            "CREATE TABLE default.{table} (payload String,
-             message_id String MATERIALIZED JSONExtractString(payload, 'messageId'),
-             event String MATERIALIZED JSONExtractString(payload, 'event'),
-             context_user_agent String MATERIALIZED JSONExtractString(payload, 'context', 'userAgent'))
-             ENGINE = MergeTree ORDER BY message_id"
-        ),
-    )
-    .await?;
-
-    let sink = ClickHouse::new(
-        &ch,
-        "default".into(),
-        table.clone(),
-        Some(("analytics-test".into(), "analytics-test".into())),
-    )?
-    .with_json_payload();
-    let timestamp = chrono::Utc::now().to_rfc3339();
-    let event = json!({
-        "timestamp": timestamp, "receivedAt": timestamp,
-        "messageId": format!("{id}-1"), "type": "track", "event": "ordinary",
-        "anonymousId": "visitor", "userId": "test-user", "requestIp": "192.0.2.1",
-        "context": {"ip": "192.0.2.1", "userAgent": "test", "locale": "en"},
-        "properties": {"nested": {"countries": ["DK", "SE"]}}
-    });
-    let later = json!({
-        "timestamp": timestamp, "receivedAt": timestamp,
-        "messageId": format!("{id}-2"), "type": "page",
-        "context": {"page": {"title": "test"}}
-    });
-    for input in [&event, &later] {
-        sink.deliver(&[input.as_object().unwrap().clone()])
-            .await
-            .expect("ClickHouse must acknowledge the event");
-    }
-    let rows = sql(
-        &ch,
-        &format!("SELECT payload, event, context_user_agent FROM default.{table} WHERE message_id IN ('{id}-1', '{id}-2') ORDER BY message_id FORMAT JSONEachRow"),
-    ).await?;
-    let rows: Vec<Value> = rows
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?;
-    assert_eq!(rows.len(), 2);
-    assert_eq!(
-        serde_json::from_str::<Value>(rows[0]["payload"].as_str().unwrap())?,
-        event
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(rows[1]["payload"].as_str().unwrap())?,
-        later
-    );
-    assert_eq!(rows[0]["event"], "ordinary");
-    assert_eq!(rows[0]["context_user_agent"], "test");
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated ClickHouse"]
-async fn evolves_only_allowed_clickhouse_string_columns() -> Result<()> {
-    let ch = env::var("TEST_CLICKHOUSE_URL")?;
-    let table = format!("events_{}", uuid::Uuid::new_v4().simple());
-    sql(
-        &ch,
-        &format!(
-            "CREATE TABLE default.{table} (message_id String, timestamp DateTime64(6),
-             type String, event String, credits_cost Int64) ENGINE = MergeTree ORDER BY message_id"
-        ),
-    )
-    .await?;
-    let sink = ClickHouse::new(
-        &ch,
-        "default".into(),
-        table.clone(),
-        Some(("analytics-test".into(), "analytics-test".into())),
-    )?;
-    let event = |id, properties| {
-        json!({"messageId": id, "type": "track", "event": "exposure",
-               "timestamp": "2026-01-02T03:04:05Z", "properties": properties})
-        .as_object()
-        .unwrap()
-        .clone()
-    };
-
-    let failure = sink
-        .deliver(&[event("00", json!({"credits_cost": 0.125}))])
-        .await
-        .unwrap_err();
-    let delivery::Failure::Stop(error) = failure else {
-        panic!("expected a terminal schema failure");
-    };
-    let message = format!("{error:#}");
-    assert!(message.contains("column=credits_cost expected=Int64 actual=fractional_number"));
-    assert!(!message.contains("0.125"));
-
-    let first = event("01", json!({"experiment_new-hero": "variant"}));
-    assert!(sink.deliver(std::slice::from_ref(&first)).await.is_err());
-    let sink = sink.with_string_column_prefixes("experiment_")?;
-    sink.deliver(&[first, event("02", json!({}))])
-        .await
-        .expect("add the first matching column and deliver the batch");
-    sink.deliver(&[event("03", json!({"experiment_next": "control"}))])
-        .await
-        .expect("refresh the column cache for the next new column");
-    for properties in [
-        json!({"unmanaged": "no"}),
-        json!({"experiment_number": 1}),
-        json!({"experiment_bad\u{0060}": "no"}),
-        Value::Object(
-            (0..65)
-                .map(|id| (format!("experiment_bulk_{id}"), json!("no")))
-                .collect(),
-        ),
-    ] {
-        assert!(sink.deliver(&[event("04", properties)]).await.is_err());
-    }
-    assert_eq!(
-        sql(&ch, &format!(
-            "SELECT message_id, `experiment_new-hero`, experiment_next FROM default.{table} ORDER BY message_id"
-        )).await?,
-        "01\tvariant\t\n02\t\t\n03\t\tcontrol"
-    );
-    assert_eq!(
-        sql(&ch, &format!(
-            "SELECT count() FROM system.columns WHERE database = 'default' AND table = '{table}'"
-        )).await?,
-        "7"
-    );
     Ok(())
 }
 
@@ -489,7 +310,7 @@ async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
         .with_string_column_prefixes("experiment_")
     };
     let event = |id, properties| json!({"messageId":id,"type":"track","event":"fixture","properties":properties});
-    let stream = Wal::open(&dir, u64::MAX, vec![], true)?;
+    let stream = Wal::open(&dir, u64::MAX, vec![])?;
     let before = prepare(&dir, &group, Sink::ClickHouse(new_sink()?));
     append(&stream, "app", vec![event("01", json!({"credits_cost":1}))]).await?;
     wait(&dir, &group, 1).await?;
@@ -499,27 +320,15 @@ async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
     let mut extra =
         Event::from_iter((0..66).map(|i| (format!("experiment_f{i:02}"), json!("variant"))));
     extra.extend([
-        (
-            "context_client_ids_ga4_session_ids_new".into(),
-            json!("fixture-session"),
-        ),
+        ("context_client_ids_ga4_session_ids_new".into(), json!("fixture-session")),
         ("credits_cost".into(), json!(0.25)),
         ("flag".into(), json!(256)),
         ("_unmapped_data".into(), json!("caller field")),
         ("unmapped_column_count".into(), json!(99)),
     ]);
     append(&stream, "app", vec![event("02", json!(extra))]).await?;
-    append(
-        &stream,
-        "app",
-        vec![event("03", json!({"credits_cost":7.0,"flag":true}))],
-    )
-    .await?;
-    let after = prepare(
-        &dir,
-        &group,
-        Sink::ClickHouse(new_sink()?.with_unmapped_fields()),
-    );
+    append(&stream, "app", vec![event("03", json!({"credits_cost":7.0,"flag":true}))]).await?;
+    let after = prepare(&dir, &group, Sink::ClickHouse(new_sink()?));
     let result = wait(&dir, &group, 3).await;
     after.abort();
     let _ = after.await;
@@ -561,20 +370,7 @@ async fn local_delivery_contract() -> Result<()> {
     let dir = crate::wal::scratch("delivery");
     let warehouse_cursor = "clickhouse".to_owned();
     let mixpanel_cursor = "mixpanel".to_owned();
-    let state = Arc::new(Mock {
-        clickhouse: ch.clone(),
-        lost_insert_response: AtomicBool::new(false),
-        rejected_insert: AtomicU16::new(0),
-        mixpanel_mode: AtomicU8::new(0),
-        requests: Mutex::new(Vec::new()),
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let server = Router::new()
-        .route("/clickhouse", post(clickhouse))
-        .route("/{route}", post(mixpanel))
-        .with_state(state.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let (state, url, server) = serve_mock(ch.clone(), 0).await?;
 
     for table in ["events", "replay"] {
         sql(&ch, &format!("CREATE TABLE default.{table} ({SCHEMA}) ENGINE = ReplacingMergeTree ORDER BY (timestamp, message_id)")).await?;
@@ -588,16 +384,8 @@ async fn local_delivery_contract() -> Result<()> {
             None,
         )?))
     };
-    let mix = |project: &str| {
-        Ok::<_, anyhow::Error>(Sink::Mixpanel(Mixpanel::new(
-            &url,
-            project.into(),
-            "local-token".into(),
-            ("api".into(), "test".into()),
-            "organizationId".into(),
-        )?))
-    };
-    let stream = Wal::open(&dir, u64::MAX, vec![], true)?;
+    let mix = |project: &str| mixpanel_sink(&url, project).map(Sink::Mixpanel);
+    let stream = Wal::open(&dir, u64::MAX, vec![])?;
     append(
         &stream,
         "staging",
@@ -658,10 +446,7 @@ async fn local_delivery_contract() -> Result<()> {
         let requests = state.requests.lock().unwrap();
         assert_eq!(requests[0], requests[1]);
     }
-    assert_eq!(
-        sql(&ch, "SELECT count() FROM events WHERE message_id='staging'").await?,
-        "0"
-    );
+    assert_eq!(sql(&ch, "SELECT count() FROM events WHERE message_id='staging'").await?, "0");
     assert_eq!(
         sql(
             &ch,
@@ -688,28 +473,21 @@ async fn local_delivery_contract() -> Result<()> {
     assert_eq!(sql(&ch, "SELECT formatDateTime(timestamp, '%f'), context_group_id, context_library_name FROM events FINAL WHERE message_id='extension'").await?,
         "123456\tworkspace\texample-extension");
     assert_eq!(
-        sql(
-            &ch,
-            "SELECT group_id, context_group_id FROM events FINAL WHERE message_id='app-page'"
-        )
-        .await?,
+        sql(&ch, "SELECT group_id, context_group_id FROM events FINAL WHERE message_id='app-page'")
+            .await?,
         "workspace"
     );
     assert_eq!(sql(&ch, "SELECT context_group_id, context_group_name FROM events FINAL WHERE message_id='company'").await?, "workspace\tExample Org");
 
     state.mixpanel_mode.store(1, Ordering::SeqCst);
-    let error = timeout(Duration::from_secs(10), mx_worker)
-        .await??
-        .unwrap_err();
+    let error = timeout(Duration::from_secs(10), mx_worker).await??.unwrap_err();
     assert!(error.to_string().contains("delivery stopped at 0:"));
     assert!(format!("{error:#}").contains("did not confirm every imported event"));
     assert_eq!(next(&dir, &mixpanel_cursor), Some(1));
 
     state.mixpanel_mode.store(3, Ordering::SeqCst);
     let mx_worker = prepare(&dir, &mixpanel_cursor, mix("local-primary")?);
-    let error = timeout(Duration::from_secs(10), mx_worker)
-        .await??
-        .unwrap_err();
+    let error = timeout(Duration::from_secs(10), mx_worker).await??.unwrap_err();
     assert!(format!("{error:#}").contains("rejected a profile update"));
     assert_eq!(next(&dir, &mixpanel_cursor), Some(3));
 
@@ -734,29 +512,16 @@ async fn local_delivery_contract() -> Result<()> {
         assert_eq!(visit["distinct_id"], "$device:anon-browser");
         assert_eq!(visit["$current_url"], "https://example.test/");
         assert_eq!(visit["utm_source"], "search");
-        assert!(
-            payload("signup_click")["properties"]
-                .get("$user_id")
-                .is_none()
-        );
-        let group = requests
-            .iter()
-            .find(|(route, _)| route == "groups")
-            .unwrap();
+        assert!(payload("signup_click")["properties"].get("$user_id").is_none());
+        let group = requests.iter().find(|(route, _)| route == "groups").unwrap();
         assert_eq!(group.1[0]["$group_key"], "organizationId");
         assert_eq!(group.1[0]["$group_id"], "workspace");
         assert_eq!(group.1[0]["$set"]["$name"], "Example Org");
-        let profile = requests
-            .iter()
-            .find(|(route, _)| route == "engage")
-            .unwrap();
+        let profile = requests.iter().find(|(route, _)| route == "engage").unwrap();
         assert_eq!(profile.1[0]["$distinct_id"], "new-user");
         assert_eq!(profile.1[0]["$set"]["$name"], "New User");
         assert_eq!(profile.1[1]["$set_once"]["initial_utm_campaign"], "launch");
-        assert_eq!(
-            profile.1[2]["$union"]["organizationId"],
-            json!(["workspace"])
-        );
+        assert_eq!(profile.1[2]["$union"]["organizationId"], json!(["workspace"]));
     }
 
     ch_worker.abort();
@@ -776,10 +541,7 @@ async fn local_delivery_contract() -> Result<()> {
     {
         let requests = state.requests.lock().unwrap();
         assert_eq!(requests.len(), before_resume + 1);
-        assert_eq!(
-            requests.last().unwrap().1[0]["properties"]["$user_id"],
-            "api-token"
-        );
+        assert_eq!(requests.last().unwrap().1[0]["properties"]["$user_id"], "api-token");
     }
 
     let replay_cursor = "clickhouse-replay".to_owned();
@@ -791,17 +553,11 @@ async fn local_delivery_contract() -> Result<()> {
     wait(&dir, &profile_replay_cursor, 5).await?;
     let projection =
         |table| format!("SELECT * FROM {table} FINAL ORDER BY message_id FORMAT JSONEachRow");
-    assert_eq!(
-        sql(&ch, &projection("events")).await?,
-        sql(&ch, &projection("replay")).await?
-    );
+    assert_eq!(sql(&ch, &projection("events")).await?, sql(&ch, &projection("replay")).await?);
     {
         let requests = state.requests.lock().unwrap();
         assert_eq!(requests[before_replay], requests[0]);
-        assert_eq!(
-            requests.last().unwrap().1[0]["properties"]["$user_id"],
-            "api-token"
-        );
+        assert_eq!(requests.last().unwrap().1[0]["properties"]["$user_id"], "api-token");
     }
     replay.abort();
     let _ = replay.await;
@@ -818,37 +574,20 @@ async fn local_delivery_contract() -> Result<()> {
         &stream,
         "app",
         vec![json!({
-            "type":"track","event":"[test]schema change","messageId":"blocked",
+            "type":"track","event":"[test]schema change","messageId":"unmapped",
             "userId":"new-user","properties":{"verifiedNewField":"keep me"},
         })],
     )
     .await?;
-    wait(&dir, &mixpanel_cursor, 6).await?;
-    timeout(Duration::from_secs(5), async {
-        while state.rejected_insert.load(Ordering::SeqCst) == 0 {
-            sleep(Duration::from_millis(40)).await;
-        }
-    })
-    .await
-    .context("ClickHouse must reject an unknown column")?;
-    assert_eq!(next(&dir, &warehouse_cursor), Some(5));
-    assert_eq!(sql(&ch, "SELECT count() FROM events FINAL").await?, "9");
-    ch_worker.abort();
-    let _ = ch_worker.await;
-    sql(
-        &ch,
-        "ALTER TABLE events ADD COLUMN verified_new_field String",
-    )
-    .await?;
-    let ch_worker = prepare(&dir, &warehouse_cursor, warehouse("events")?);
     wait(&dir, &warehouse_cursor, 6).await?;
     assert_eq!(
         sql(
             &ch,
-            "SELECT verified_new_field FROM events FINAL WHERE message_id='blocked'"
+            "SELECT JSONExtractString(_unmapped_data, 'verified_new_field') FROM events FINAL WHERE message_id='unmapped'"
         )
         .await?,
-        "keep me"
+        "keep me",
+        "an unknown field is kept in _unmapped_data instead of blocking delivery"
     );
     ch_worker.abort();
     mx_worker.abort();

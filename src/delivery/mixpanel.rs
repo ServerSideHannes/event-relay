@@ -15,32 +15,17 @@ pub struct Mixpanel {
     auth: (String, String),
     group_key: String,
     client: Client,
-    filter_bots: bool,
-    send_identify_events: bool,
 }
 
 impl Mixpanel {
     pub fn from_env() -> Result<Self> {
-        let read_flag = |name| match env::var(name) {
-            Ok(value) => value
-                .parse::<bool>()
-                .with_context(|| format!("invalid {name}")),
-            Err(env::VarError::NotPresent) => Ok(false),
-            Err(error) => Err(error.into()),
-        };
-        let filter_bots = read_flag("ANALYTICS_MIXPANEL_FILTER_BOTS")?;
-        let send_identify_events = read_flag("ANALYTICS_MIXPANEL_SEND_IDENTIFY_EVENTS")?;
         Self::new(
             &env::var("ANALYTICS_SINK_URL")?,
             env::var("ANALYTICS_MIXPANEL_PROJECT_ID")?,
             env::var("ANALYTICS_MIXPANEL_TOKEN")?,
-            (
-                env::var("ANALYTICS_MIXPANEL_USER")?,
-                env::var("ANALYTICS_MIXPANEL_PASSWORD")?,
-            ),
+            (env::var("ANALYTICS_MIXPANEL_USER")?, env::var("ANALYTICS_MIXPANEL_PASSWORD")?),
             env::var("ANALYTICS_MIXPANEL_GROUP_KEY")?,
         )
-        .map(|sink| sink.with_options(filter_bots, send_identify_events))
     }
 
     pub fn new(
@@ -61,29 +46,14 @@ impl Mixpanel {
             ),
             "invalid Mixpanel group key"
         );
-        Ok(Self {
-            url: endpoint(url)?,
-            project_id,
-            token,
-            auth,
-            group_key,
-            client: http()?,
-            filter_bots: false,
-            send_identify_events: false,
-        })
-    }
-
-    pub fn with_options(mut self, filter_bots: bool, send_identify_events: bool) -> Self {
-        self.filter_bots = filter_bots;
-        self.send_identify_events = send_identify_events;
-        self
+        Ok(Self { url: endpoint(url)?, project_id, token, auth, group_key, client: http()? })
     }
 
     pub(crate) async fn deliver(&self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
         let mut batch = Vec::new();
         let mut counts = DeliveryCounts::default();
         for event in events {
-            if self.filter_bots && is_bot(event) {
+            if is_bot(event) {
                 counts.bot_filtered += 1;
                 continue;
             }
@@ -93,9 +63,7 @@ impl Mixpanel {
                     counts.written += self.import(&batch).await?;
                     batch.clear();
                     counts.profile_updates += usize::from(self.identify(event).await?);
-                    if self.send_identify_events {
-                        batch.push(self.track_event(event)?);
-                    }
+                    batch.push(self.track_event(event)?);
                 }
                 Some("group") => {
                     counts.written += self.import(&batch).await?;
@@ -179,10 +147,7 @@ impl Mixpanel {
         };
         let id = text(event, "messageId").context("missing Mixpanel messageId")?;
         props.insert("distinct_id".into(), json!(distinct));
-        props.insert(
-            "time".into(),
-            json!(timestamp("timestamp")?.min(timestamp("receivedAt")?)),
-        );
+        props.insert("time".into(), json!(timestamp("timestamp")?.min(timestamp("receivedAt")?)));
         props.insert(
             "$insert_id".into(),
             json!(format!("{:x}", md5::compute(format!("{id}_{name}")))),
@@ -216,10 +181,7 @@ impl Mixpanel {
             items.push(profile("$set_once", json!(fields)));
         }
         if let Some(group) = self.group(event) {
-            items.push(profile(
-                "$union",
-                json!({ (self.group_key.clone()): [group] }),
-            ));
+            items.push(profile("$union", json!({ (self.group_key.clone()): [group] })));
         }
         self.update("engage", json!(items)).await?;
         Ok(true)
@@ -231,10 +193,7 @@ impl Mixpanel {
             .and_then(Value::as_object)
             .and_then(|props| text(props, &self.group_key))
             .or_else(|| {
-                event
-                    .get("context")
-                    .and_then(Value::as_object)
-                    .and_then(|ctx| text(ctx, "groupId"))
+                event.get("context").and_then(Value::as_object).and_then(|ctx| text(ctx, "groupId"))
             })
             .or_else(|| text(event, "groupId"))
     }
@@ -245,20 +204,15 @@ impl Mixpanel {
         }
         let url = self.url.join("/import").context("invalid import URL")?;
         let response = json_reply(
-            accepted(
-                self.client
-                    .post(url)
-                    .query(&[("strict", "1"), ("project_id", self.project_id.as_str())])
-                    .basic_auth(&self.auth.0, Some(&self.auth.1))
-                    .json(batch),
-            )
-            .await?,
+            self.client
+                .post(url)
+                .query(&[("strict", "1"), ("project_id", self.project_id.as_str())])
+                .basic_auth(&self.auth.0, Some(&self.auth.1))
+                .json(batch),
         )
         .await?;
         if response["num_records_imported"].as_u64() != Some(batch.len() as u64)
-            || response["failed_records"]
-                .as_array()
-                .is_some_and(|records| !records.is_empty())
+            || response["failed_records"].as_array().is_some_and(|records| !records.is_empty())
         {
             return Err(anyhow::anyhow!("Mixpanel did not confirm every imported event").into());
         }
@@ -266,20 +220,10 @@ impl Mixpanel {
     }
 
     async fn update(&self, route: &str, batch: Value) -> DeliveryResult<()> {
-        let url = self
-            .url
-            .join(&format!("/{route}"))
-            .context("invalid profile URL")?;
-        let response = json_reply(
-            accepted(
-                self.client
-                    .post(url)
-                    .query(&[("verbose", "1"), ("ip", "0")])
-                    .json(&batch),
-            )
-            .await?,
-        )
-        .await?;
+        let url = self.url.join(&format!("/{route}")).context("invalid profile URL")?;
+        let response =
+            json_reply(self.client.post(url).query(&[("verbose", "1"), ("ip", "0")]).json(&batch))
+                .await?;
         if response["status"].as_i64() != Some(1) {
             return Err(anyhow::anyhow!("Mixpanel rejected a profile update").into());
         }
@@ -288,30 +232,23 @@ impl Mixpanel {
 }
 
 fn is_bot(event: &Event) -> bool {
-    let Some(ua) = event
-        .get("context")
-        .and_then(|ctx| ctx["userAgent"].as_str())
-    else {
+    let Some(ua) = event.get("context").and_then(|ctx| ctx["userAgent"].as_str()) else {
         return false;
     };
     let ua = ua.to_ascii_lowercase();
-    ["bot", "spider", "headless", "crawler", "uptimia"]
-        .iter()
-        .any(|keyword| ua.contains(keyword))
+    ["bot", "spider", "headless", "crawler", "uptimia"].iter().any(|keyword| ua.contains(keyword))
 }
 
-async fn json_reply(response: reqwest::Response) -> DeliveryResult<Value> {
-    response
+async fn json_reply(request: reqwest::RequestBuilder) -> DeliveryResult<Value> {
+    accepted(request)
+        .await?
         .json()
         .await
         .map_err(|_| Failure::Retry("unreadable Mixpanel response", None))
 }
 
 fn object(value: Option<&Value>) -> Event {
-    value
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
+    value.and_then(Value::as_object).cloned().unwrap_or_default()
 }
 
 fn campaign(value: &Value, prefix: &str) -> Event {
@@ -326,21 +263,12 @@ fn campaign(value: &Value, prefix: &str) -> Event {
 
 fn profile_traits(event: &Event) -> Event {
     let mut traits = object(
-        event
-            .get("traits")
-            .or_else(|| event.get("context").and_then(|ctx| ctx.get("traits"))),
+        event.get("traits").or_else(|| event.get("context").and_then(|ctx| ctx.get("traits"))),
     );
     traits.remove("groupId");
-    for key in [
-        "avatar",
-        "email",
-        "phone",
-        "name",
-        "first_name",
-        "last_name",
-        "timezone",
-        "unsubscribed",
-    ] {
+    for key in
+        ["avatar", "email", "phone", "name", "first_name", "last_name", "timezone", "unsubscribed"]
+    {
         if let Some(value) = traits.remove(key) {
             traits.insert(format!("${key}"), value);
         }
@@ -350,16 +278,9 @@ fn profile_traits(event: &Event) -> Event {
 
 fn device_id(event: &Event, context: &Value, actor: Option<&str>) -> Option<String> {
     if let Some(id) = text(event, "anonymousId")
-        && !matches!(
-            id,
-            "undefined" | "unknown" | "00000000-0000-0000-0000-000000000000"
-        )
+        && !matches!(id, "undefined" | "unknown" | "00000000-0000-0000-0000-000000000000")
     {
-        return Some(if id.len() <= 250 {
-            id.into()
-        } else {
-            format!("{:x}", Sha256::digest(id))
-        });
+        return Some(if id.len() <= 250 { id.into() } else { format!("{:x}", Sha256::digest(id)) });
     }
     let ip = context["ip"].as_str().unwrap_or_default();
     if let Some(actor) = actor {
@@ -370,9 +291,6 @@ fn device_id(event: &Event, context: &Value, actor: Option<&str>) -> Option<Stri
     }
     Some(format!(
         "{:x}",
-        Sha256::digest(format!(
-            "{ip}{}",
-            context["userAgent"].as_str().unwrap_or_default()
-        ))
+        Sha256::digest(format!("{ip}{}", context["userAgent"].as_str().unwrap_or_default()))
     ))
 }

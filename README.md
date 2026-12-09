@@ -4,7 +4,7 @@ A self-hosted Rust event collector. It accepts a subset of Jitsu browser SDK and
 
 ## Ingest
 
-Ingest appends every accepted request to a write-ahead log (segment files under `ANALYTICS_WAL_DIR`) and acknowledges once a group `fdatasync` has put it on disk, so many concurrent requests share one flush. Delivery workers tail the same files, so a new event reaches a sink within a couple of milliseconds, and keep their own cursors in the same directory. Ingest and its delivery workers must run on the same machine with that directory mounted (in Kubernetes, containers of one pod with a shared volume); run several such instances for availability. Delivered segments are deleted once every worker listed in `ANALYTICS_WAL_CONSUMERS` has passed them; with no consumers listed nothing is kept. When the log reaches `ANALYTICS_WAL_MAX_BYTES` (default 8 GiB) ingest answers 503 and `/ready` fails until delivery catches up. Set `ANALYTICS_WAL_SYNC=false` to skip the flush: acknowledged events then survive a process crash but not a power or node loss. The container runs on Linux amd64 and includes the pinned Jitsu browser SDK at `/p.js`.
+Ingest appends every accepted request to a write-ahead log (segment files under `ANALYTICS_WAL_DIR`) and acknowledges once a group `fdatasync` has put it on disk, so many concurrent requests share one flush. Delivery workers tail the same files, so a new event reaches a sink within a couple of milliseconds, and keep their own cursors in the same directory. Ingest and its delivery workers must run on the same machine with that directory mounted (in Kubernetes, containers of one pod with a shared volume); run several such instances for availability. Delivered segments are deleted once every worker listed in `ANALYTICS_WAL_CONSUMERS` has passed them; with no consumers listed nothing is kept. When the log reaches `ANALYTICS_WAL_MAX_BYTES` (default 8 GiB) ingest answers 503 and `/ready` fails until delivery catches up. The container runs on Linux amd64 and includes the pinned Jitsu browser SDK at `/p.js`.
 
 ```sh
 export ANALYTICS_SOURCES='[{"id":"demo","key":"demo:fixture","client":"browser"}]'
@@ -37,19 +37,25 @@ The [Helm chart](charts/event-relay) runs on amd64 nodes. In the same namespace 
 kubectl create secret generic event-relay-ingest \
   --from-literal='ANALYTICS_SOURCES=[{"id":"demo","key":"demo:fixture","client":"browser"}]'
 helm upgrade --install event-relay oci://ghcr.io/serversidehannes/charts/event-relay \
-  --version 0.5.0
+  --version 0.6.0
 kubectl port-forward svc/event-relay-ingest 3049:3049
 ```
 
-The chart runs a StatefulSet of `replicas` independent pods (default 2). Each pod runs ingest and every enabled sink as containers sharing its own log volume (`wal-<release>-ingest-<n>`, sized by `wal.size`, default 10Gi, with `wal.storageClassName`), and pods are spread over nodes. Pods do not coordinate: the Service load-balances requests across ready pods, so losing a pod does not stop ingest, and each pod delivers only the events it accepted. Events accepted by a pod that dies stay in its volume and are delivered when the pod is rescheduled, so use a storage class whose volume can reattach elsewhere if you need to survive node loss, such as a replicated Longhorn volume. Order across pods is not preserved, and ClickHouse and Mixpanel must tolerate that and duplicates (`ReplacingMergeTree`, Mixpanel `$insert_id`). A pod holds data only until its workers deliver it, normally one or two 64 MiB files; if a sink is down the log grows until `wal.maxBytes` (default 8 GiB), then that pod answers 503 and the other pods keep accepting. At about 360 bytes per minimal test event that is roughly 20M events per pod; real browser events are larger. A rolling restart updates one pod at a time and, in a test with 600 requests/s through three pods, dropped about 0.02% of requests from a client that does not retry; clients that retry see no loss. Scaling down or uninstalling keeps the volumes (including undelivered events) so nothing is lost silently: scale back up, or drain the pod's sinks, before deleting an orphaned `wal-*` claim.
+The chart runs a StatefulSet of `replicas` pods (default 2), spread over nodes. Each pod runs ingest and every enabled sink as containers sharing its own log volume (`wal-<release>-ingest-<n>`, `wal.size` default 10Gi, `wal.storageClassName`). Pods do not coordinate: the Service balances requests across ready pods, and each pod delivers only the events it accepted.
 
-To enable a worker, create a Secret with the sink settings and `ANALYTICS_DELIVERY_SOURCES` (see below). For example, use `--set-string workers.clickhouse-json=event-relay-clickhouse` on the Helm command. The chart supports `clickhouse-json`, `clickhouse`, and `mixpanel`. Create the destination table before enabling ClickHouse. A pod that fails is restarted by Kubernetes and its workers resume from their cursors, so accepted events are not lost; there is no hot standby for a single pod's log, which is why the chart defaults to two pods. Moving from chart 0.4: events still in Kafka are not read by this version, so let every consumer group reach zero lag before upgrading.
+- A failed pod restarts and its workers resume from their cursors. Its undelivered events wait in its volume, so to survive node loss use a storage class that can reattach elsewhere, such as replicated Longhorn.
+- Order across pods is not preserved and delivery can repeat events, so destinations must tolerate both (`ReplacingMergeTree`, Mixpanel `$insert_id`).
+- While a sink is down a pod's log grows until `wal.maxBytes` (default 8 GiB, keep it below `wal.size`); then that pod answers 503 and the others keep accepting.
+- Rolling restarts update one pod at a time; clients that retry lose nothing.
+- Scaling down or uninstalling keeps the volumes. Scale back up, or let the pod's sinks drain, before deleting an orphaned `wal-*` claim.
 
-Non-secret settings can live in a ConfigMap instead: set `ingest.configMap` or `workerConfigMaps.<worker>` to its name. It is loaded before the Secret, so a key in the Secret overrides the same key in the ConfigMap. Keep credentials in the Secret.
+To enable a sink, create a Secret with its settings and `ANALYTICS_DELIVERY_SOURCES` (see below) and set `workers.<sink>` to its name, for example `--set-string workers.clickhouse=event-relay-clickhouse`. Supported sinks are `clickhouse` and `mixpanel`; create the ClickHouse table first. Non-secret settings can go in a ConfigMap named by `workerConfigMaps.<sink>`; keys in the Secret override it. The chart only references existing Secrets and ConfigMaps, so manage ExternalSecrets separately.
 
-The chart only references existing Kubernetes Secrets and ConfigMaps. If you use External Secrets Operator, manage your ExternalSecret separately and pass the name of the resulting Secret to the chart. Set `workerInitContainers.<mode>` to a list of Kubernetes init containers if a worker needs a startup task.
+Set `ingress.host` to publish the browser endpoints (`/p.js` and `/api/s/*`) through a Traefik `IngressRoute` on `ingress.entryPoints` (default `websecure`), with TLS from `ingress.tlsSecret`. Server batches (`/v1/batch`) stay internal. List the accepted browser keys in `ingress.writeKeys` by key ID, the part before `:`, to reject other keys at the edge; add `origin` to a key to also require that `Origin` header. With no keys listed, every POST is forwarded and ingest checks the key.
 
-Set `logLevel` (for example `event_relay=debug,warn`) to pass `RUST_LOG` to every deployment; it is unset by default, so the image logs at `info`.
+Set `ingest.trustedProxies` to pass `ANALYTICS_TRUSTED_PROXIES` (see Ingest): behind Traefik, list the pod CIDR Traefik runs in plus every proxy in front of it, or every event gets Traefik's address.
+
+Set `logLevel` (for example `event_relay=debug,warn`) to pass `RUST_LOG` to every container; unset, the image logs at `info`.
 
 To publish a chart release, bump its `version` in `charts/event-relay/Chart.yaml` and merge to `main`. Published versions are not overwritten.
 
@@ -57,27 +63,24 @@ To publish a chart release, bump its `version` in `charts/event-relay/Chart.yaml
 
 Run the worker next to ingest, mounting the same `ANALYTICS_WAL_DIR`, with one of these commands. Set `ANALYTICS_WAL_DIR`, `ANALYTICS_DELIVERY_SOURCES` (space-separated source IDs), and `ANALYTICS_SINK_URL`. Each worker keeps `<sink>.cursor` in that directory (the sink name is the cursor name that `ANALYTICS_WAL_CONSUMERS` refers to) and refuses to start if another process holds it. A fresh cursor starts at the oldest retained event; delete the cursor files to replay what the log still holds.
 
-- `deliver clickhouse-json`: inserts the complete normalized event into a `payload String` column. For example, `CREATE TABLE default.events (payload String) ENGINE = MergeTree ORDER BY tuple()`.
-- `deliver clickhouse`: inserts a flattened row with strict column matching. See the [schema fixture](src/tests/delivery.rs) for examples of the generated columns.
+- `deliver clickhouse`: inserts a flattened row. See the [schema fixture](src/tests/delivery.rs) for examples of the generated columns.
 - `deliver mixpanel`: sends events to the configured Mixpanel region and writes profile updates.
 
-Both ClickHouse modes use `ANALYTICS_CLICKHOUSE_DATABASE` and `ANALYTICS_CLICKHOUSE_TABLE`. To authenticate, set `ANALYTICS_CLICKHOUSE_USER` and `ANALYTICS_CLICKHOUSE_PASSWORD`. Scope the worker's permissions to its destination.
+ClickHouse uses `ANALYTICS_CLICKHOUSE_DATABASE` and `ANALYTICS_CLICKHOUSE_TABLE`. To authenticate, set `ANALYTICS_CLICKHOUSE_USER` and `ANALYTICS_CLICKHOUSE_PASSWORD`. Scope the worker's permissions to its destination.
 
-The flat writer is strict by default. To allow new string columns, set `ANALYTICS_CLICKHOUSE_STRING_COLUMN_PREFIXES` to a space-separated list of narrow prefixes ending in `_`, such as `experiment_`. The worker needs access to column metadata and `ALTER ADD COLUMN` on the destination table. It adds eligible columns before inserting, with a limit of 64 matching columns including existing ones. Use one schema-evolving writer per table. Other unknown fields still stop delivery rather than being dropped. This setting does not affect `clickhouse-json`.
+The table needs a `_unmapped_data String` column. Fields without a matching column, and String, Boolean, or numeric values that do not fit their column's type, are kept there as JSON instead of blocking delivery. If present as `Int64`, `unmapped_column_count` records how many fields were moved. The worker needs access to column metadata and re-reads it every 30 seconds. Missing required event metadata, other ClickHouse errors, and malformed records still stop delivery.
 
-Set `ANALYTICS_CLICKHOUSE_PRESERVE_UNMAPPED=true` to keep unknown flattened fields and incompatible String, Boolean, or numeric values in a writable `_unmapped_data String` column. If present as `Int64`, `unmapped_column_count` records how many fields were moved. Eligible String columns still evolve within the configured limit; excess fields go to the fallback column. Missing required event metadata, other ClickHouse errors, and malformed records still stop delivery. This is off by default, does not affect `clickhouse-json`, and does not change cursor identity.
+To add real String columns for new fields instead, set `ANALYTICS_CLICKHOUSE_STRING_COLUMN_PREFIXES` to a space-separated list of narrow prefixes ending in `_`, such as `experiment_`. The worker then also needs `ALTER ADD COLUMN` on the table. It adds eligible columns before inserting, with a limit of 64 matching columns including existing ones; excess fields go to `_unmapped_data`. Use one schema-evolving writer per table.
 
-Mixpanel uses `ANALYTICS_MIXPANEL_PROJECT_ID`, `ANALYTICS_MIXPANEL_TOKEN`, `ANALYTICS_MIXPANEL_USER`, `ANALYTICS_MIXPANEL_PASSWORD`, and `ANALYTICS_MIXPANEL_GROUP_KEY`. Use the HTTPS endpoint for your project region. Set `ANALYTICS_MIXPANEL_FILTER_BOTS=true` to skip events with Jitsu's bot user-agent keywords, and `ANALYTICS_MIXPANEL_SEND_IDENTIFY_EVENTS=true` to send an `Identify` event after updating the profile. Both are off by default.
+Mixpanel uses `ANALYTICS_MIXPANEL_PROJECT_ID`, `ANALYTICS_MIXPANEL_TOKEN`, `ANALYTICS_MIXPANEL_USER`, `ANALYTICS_MIXPANEL_PASSWORD`, and `ANALYTICS_MIXPANEL_GROUP_KEY`. Use the HTTPS endpoint for your project region. Events with Jitsu's bot user-agent keywords are skipped, and each `identify` also sends an `Identify` event after updating the profile.
 
 Ingest acknowledges after the log is flushed to disk, and returns 503 while the log is unwritable or full. A request that returns 503 may still have been stored, so a client retry can duplicate it. Delivery is at least once: the cursor advances after sink acknowledgement and is written to a `.live` file without fsync after every record, so a killed process replays at most the record in flight; the durable cursor file is fsynced every 32 records, every 100 ms and when the worker goes idle, so a power loss can replay that many records. A torn record at the end of the log from a crash is cut off when ingest starts. If the log is corrupt, delivery stops with an error instead of skipping events.
 
 ## Logging
 
-Logs go to stderr. Set `RUST_LOG` to control verbosity (default `info`; for example `RUST_LOG=event_relay=debug,warn`). Set `ANALYTICS_LOG_FORMAT=json` for one JSON object per line. Request rejections log at `warn`, log and sink failures at `warn` or `error`, and per-request and per-record detail at `debug`. Write keys and event contents are never logged.
+Logs go to stderr. Set `RUST_LOG` to control verbosity (default `info`; for example `RUST_LOG=event_relay=debug,warn`). Request rejections log at `warn`, log and sink failures at `warn` or `error`, and per-request and per-record detail at `debug`. Write keys and event contents are never logged.
 
-Set the optional `producer` field on a source in `ANALYTICS_SOURCES` (for example `"producer":"backend"`) to label records from that key in ingest and delivery logs. Use 1–32 ASCII letters, numbers, underscores, or hyphens. Keys can share a routing `id` while having distinct producer labels; clients that share a key also share its label. Records without a label log `producer=unknown`. Labels do not affect routing or cursor identity.
-
-Delivery logs include the sink, log position (`segment:offset`), number of events processed, rows written to ClickHouse or events acknowledged by Mixpanel, bot-filtered events, and profile updates. ClickHouse failures include a numeric exception code when available and a schema hint when an incompatible field can be identified without logging event values.
+Delivery logs include the sink, log position (`segment:offset`), number of events processed, rows written to ClickHouse or events acknowledged by Mixpanel, bot-filtered events, and profile updates. ClickHouse failures include a numeric exception code when available.
 
 ## Develop
 

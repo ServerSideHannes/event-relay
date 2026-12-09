@@ -10,17 +10,13 @@ use anyhow::Result;
 use tracing_subscriber::EnvFilter;
 
 fn init_logging() {
-    let builder = tracing_subscriber::fmt()
+    tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_ansi(std::io::stderr().is_terminal())
-        .with_writer(std::io::stderr);
-    if env::var("ANALYTICS_LOG_FORMAT").is_ok_and(|format| format == "json") {
-        builder.json().init();
-    } else {
-        builder.init();
-    }
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 async fn run() -> Result<()> {
@@ -28,7 +24,7 @@ async fn run() -> Result<()> {
     match args.as_slice() {
         [cmd, kind] if cmd == "deliver" => delivery::from_env(kind).await,
         [] => ingest::serve().await,
-        _ => anyhow::bail!("usage: event-relay [deliver clickhouse-json|clickhouse|mixpanel]"),
+        _ => anyhow::bail!("usage: event-relay [deliver clickhouse|mixpanel]"),
     }
 }
 

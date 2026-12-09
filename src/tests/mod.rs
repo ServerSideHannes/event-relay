@@ -16,9 +16,13 @@ mod delivery;
 
 const SOURCES: &str = r#"[
     {"id":"app", "key":"test-browser", "client":"browser"},
-    {"id":"app", "key":"test-server", "client":"server", "producer":"backend"},
-    {"id":"website", "key":"test-website:test-secret", "client":"browser", "producer":"marketing"}
+    {"id":"app", "key":"test-server", "client":"server"},
+    {"id":"website", "key":"test-website:test-secret", "client":"browser"}
 ]"#;
+
+async fn status(request: reqwest::RequestBuilder) -> Result<StatusCode> {
+    Ok(request.send().await?.status())
+}
 
 async fn replay(dir: &Path, count: usize) -> Result<Vec<Value>> {
     let mut reader = Reader::new(dir, Reader::oldest(dir)?);
@@ -39,7 +43,7 @@ async fn replay(dir: &Path, count: usize) -> Result<Vec<Value>> {
 #[tokio::test]
 async fn ingest_contract() -> Result<()> {
     let dir = crate::wal::scratch("ingest");
-    let transport = Wal::open(&dir, u64::MAX, vec![], true)?;
+    let transport = Wal::open(&dir, u64::MAX, vec![])?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let script = if let Some(path) = env::var_os("TEST_SDK_FILE") {
@@ -57,22 +61,14 @@ async fn ingest_contract() -> Result<()> {
         vec![],
     );
     tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .unwrap();
+        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+            .unwrap();
     });
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(12)).build()?;
     let ready = || client.get(format!("{endpoint}/ready"));
     let send = |kind: &str, key: &str, body: Value| {
-        client
-            .post(format!("{endpoint}/api/s/{kind}"))
-            .header("x-write-key", key)
-            .json(&body)
+        client.post(format!("{endpoint}/api/s/{kind}")).header("x-write-key", key).json(&body)
     };
     let batch = |payload: Value| {
         client
@@ -80,7 +76,7 @@ async fn ingest_contract() -> Result<()> {
             .basic_auth("test-server", Some(""))
             .json(&payload)
     };
-    assert_eq!(ready().send().await?.status(), StatusCode::OK);
+    assert_eq!(status(ready()).await?, StatusCode::OK);
 
     let preflight = client
         .request(reqwest::Method::OPTIONS, format!("{endpoint}/api/s/track"))
@@ -90,54 +86,32 @@ async fn ingest_contract() -> Result<()> {
         .send()
         .await?;
     assert_eq!(preflight.status(), StatusCode::OK);
-    assert_eq!(
-        preflight.headers()["access-control-allow-origin"],
-        "https://example.test"
-    );
+    assert_eq!(preflight.headers()["access-control-allow-origin"], "https://example.test");
     let sdk = client.get(format!("{endpoint}/p.js")).send().await?;
     assert_eq!(sdk.headers()["content-type"], "application/javascript");
     let etag = sdk.headers()["etag"].clone();
     assert_eq!(sdk.bytes().await?, script);
     assert_eq!(
-        client
-            .get(format!("{endpoint}/p.js"))
-            .header("if-none-match", etag)
-            .send()
-            .await?
-            .status(),
+        status(client.get(format!("{endpoint}/p.js")).header("if-none-match", etag)).await?,
         StatusCode::NOT_MODIFIED
     );
 
     assert_eq!(
-        send("track", "test-invalid", json!({"event":"refused"}))
-            .send()
-            .await?
-            .status(),
+        status(send("track", "test-invalid", json!({"event":"refused"}))).await?,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        send("track", "test-server", json!({"event":"refused"}))
-            .send()
-            .await?
-            .status(),
+        status(send("track", "test-server", json!({"event":"refused"}))).await?,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        batch(json!({"batch":[{"type":"track","event":"not accepted"},{"type":"bad"}]}))
-            .send()
-            .await?
-            .status(),
+        status(batch(json!({"batch":[{"type":"track","event":"not accepted"},{"type":"bad"}]})))
+            .await?,
         StatusCode::BAD_REQUEST
     );
+    let too_large = json!({"event": "too large", "properties":{"blob":"o".repeat(MAX_BODY_BYTES)}});
     assert_eq!(
-        send(
-            "track",
-            "test-browser",
-            json!({"event": "too large", "properties":{"blob":"o".repeat(MAX_BODY_BYTES)}})
-        )
-        .send()
-        .await?
-        .status(),
+        status(send("track", "test-browser", too_large)).await?,
         StatusCode::PAYLOAD_TOO_LARGE
     );
 
@@ -199,45 +173,29 @@ async fn ingest_contract() -> Result<()> {
         })
     );
     assert_eq!(before[0]["events"][0]["anonymousId"], "org");
-    assert_eq!(
-        before[0]["events"][0]["properties"]["filters"]["countries"],
-        json!(["DK", "SE"])
-    );
+    assert_eq!(before[0]["events"][0]["properties"]["filters"]["countries"], json!(["DK", "SE"]));
     let event = &before[0]["events"][0];
     let stamp = |name: &str| DateTime::parse_from_rfc3339(event[name].as_str().unwrap()).unwrap();
-    assert_eq!(
-        stamp("receivedAt") - stamp("timestamp"),
-        TimeDelta::seconds(2)
-    );
+    assert_eq!(stamp("receivedAt") - stamp("timestamp"), TimeDelta::seconds(2));
     assert_eq!(before[0]["events"][1]["userId"], "token");
-    assert_eq!(before[0]["producer"], "backend");
     assert_eq!(before[1]["source"], "website");
-    assert_eq!(before[1]["producer"], "marketing");
-    assert!(before[4].get("producer").is_none());
     assert_eq!(before[1]["events"][0]["properties"]["experiment_demo"], "a");
     assert_eq!(before[2]["events"][0]["traits"]["plan"], "trial");
     assert_eq!(before[3]["events"][0]["groupId"], "org");
-    assert_eq!(
-        before[4]["events"][0]["context"]["library"]["name"],
-        "example-extension"
-    );
+    assert_eq!(before[4]["events"][0]["context"]["library"]["name"], "example-extension");
     assert!(before[4]["events"][0].get("writeKey").is_none());
     assert!(before[4]["events"][0].get("requestIp").is_none());
     assert!(before[4]["events"][0]["context"].get("headers").is_none());
 
-    send(
-        "track",
-        "test-browser",
-        json!({"event":"[test]after","messageId":"after"}),
-    )
-    .send()
-    .await?
-    .error_for_status()?;
+    send("track", "test-browser", json!({"event":"[test]after","messageId":"after"}))
+        .send()
+        .await?
+        .error_for_status()?;
     let all = replay(&dir, 6).await?;
     assert_eq!(all[..5], before);
     assert_eq!(all[5]["events"][0]["messageId"], "after");
 
-    drop(Wal::open(&dir, u64::MAX, vec![], true)?);
+    drop(Wal::open(&dir, u64::MAX, vec![])?);
     assert_eq!(replay(&dir, 6).await?, all, "records survive a restart");
     Ok(())
 }
@@ -246,7 +204,9 @@ async fn ingest_contract() -> Result<()> {
 fn rejects_empty_or_ambiguous_source_settings() {
     assert!(Source::load("[]").is_err());
     assert!(Source::load(r#"[{"id":"app","key":"","client":"server"}]"#).is_err());
-    assert!(Source::load(r#"[{"id":"app","key":"test","client":"server","producer":"https://example.test/secret"}]"#).is_err());
+    assert!(
+        Source::load(r#"[{"id":"app","key":"test","client":"server","producer":"x"}]"#).is_err()
+    );
     assert!(
         Source::load(
             r#"[

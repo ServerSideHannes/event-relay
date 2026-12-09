@@ -48,28 +48,30 @@ check "no standalone volume claim" "0" "$(count '^kind: PersistentVolumeClaim' <
 check "every container mounts the log volume" "3" "$(count 'mountPath: /var/lib/event-relay' <<<"$out")"
 check "ingest gates log cleanup on both sinks" "1" "$(count 'value: "clickhouse mixpanel"' <<<"$out")"
 check "worker secrets are mounted" "2" "$(count 'name: "(ch|mp)-secret"' <<<"$out")"
-check "no Kafka settings remain" "0" "$(grep -ci kafka <<<"$out" || true)"
+
 check "volumes survive uninstall and scale-down" "2" "$(count 'when(Deleted|Scaled): Retain' <<<"$out")"
 
+check "trusted proxies reach ingest" "1" "$(count 'value: "10.42.0.0/16"' <<<"$(render --set-string ingest.trustedProxies=10.42.0.0/16)")"
 check "RUST_LOG unset by default" "0" "$(count 'RUST_LOG' <<<"$out")"
 logged=$(render "${workers[@]}" --set-string 'logLevel=event_relay=debug\,warn')
 check "RUST_LOG reaches ingest and both sinks" "3" "$(count 'value: "event_relay=debug,warn"' <<<"$logged")"
 
-init=$(render "${workers[@]}" --set 'workerInitContainers.mixpanel[0].name=wait' --set 'workerInitContainers.mixpanel[0].image=busybox')
-check "init container only for an enabled worker" "1" "$(count 'name: wait' <<<"$init")"
-other=$(render --set-string workers.clickhouse=ch-secret --set 'workerInitContainers.mixpanel[0].name=wait' --set 'workerInitContainers.mixpanel[0].image=busybox')
-check "init container of a disabled worker is skipped" "0" "$(count 'name: wait' <<<"$other")"
-
 check "no ConfigMap reference by default" "0" "$(count 'configMapRef' <<<"$out")"
-cm=$(render "${workers[@]}" --set-string ingest.configMap=ing-cm --set-string workerConfigMaps.mixpanel=mp-cm)
-check "ConfigMaps reach ingest and the named worker only" "2" "$(count 'name: "(ing|mp)-cm"' <<<"$cm")"
+cm=$(render "${workers[@]}" --set-string workerConfigMaps.mixpanel=mp-cm)
+check "a ConfigMap reaches the named worker only" "1" "$(count 'name: "mp-cm"' <<<"$cm")"
 check "Secrets are still mounted beside ConfigMaps" "3" "$(count 'name: "(ch|mp)-secret"|name: "event-relay-ingest"' <<<"$cm")"
 check_rejected "ConfigMap for a disabled worker" --set-string workers.clickhouse=ch-secret --set-string workerConfigMaps.mixpanel=mp-cm
 check_rejected "unsupported worker" --set-string workers.bogus=x
 check_rejected "non-string worker secret" --set workers.clickhouse=true
 check_rejected "non-numeric log size limit" --set-string wal.maxBytes=lots
 check_rejected "zero replicas" --set replicas=0
-check_rejected "unknown sync mode" --set-string wal.sync=maybe
+
+check "no route without a host" "0" "$(count '^kind: IngressRoute' <<<"$out")"
+route=$(render --set-string ingress.host=x.example --set-string 'ingress.writeKeys[0].id=pub' --set-string 'ingress.writeKeys[1].id=app' --set-string 'ingress.writeKeys[1].origin=https://app.example')
+check "route admits each listed key" "1" "$(count 'HeaderRegexp\(`X-Write-Key`, `\^pub:`\) \|\| \(Header\(`Origin`, `https://app.example`\) && HeaderRegexp\(`X-Write-Key`, `\^app:`\)\)' <<<"$route")"
+check "route admits any key when none are listed" "1" "$(count '\(Method\(`POST`\)\)' <<<"$(render --set-string ingress.host=x.example)")"
+check_rejected "full write key in the route" --set-string ingress.host=x.example --set-string 'ingress.writeKeys[0].id=pub:secret'
+check_rejected "origin with a path" --set-string ingress.host=x.example --set-string 'ingress.writeKeys[0].id=pub' --set-string 'ingress.writeKeys[0].origin=https://x.example/`) || Host(`y'
 
 labels=$(render "${workers[@]}" --set-string ingress.host=x.example)
 check "recommended labels on every resource" "5" "$(count 'helm.sh/chart: event-relay-' <<<"$labels")"

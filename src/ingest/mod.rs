@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::Semaphore};
 use tower_http::{cors::CorsLayer, decompression::RequestDecompressionLayer, trace::TraceLayer};
 
+pub(super) use self::http::Source;
 use self::http::State;
-pub(super) use self::http::{Source, valid_producer};
 use crate::wal::Wal;
 
 pub(super) const SDK_SHA256: &str =
@@ -52,7 +52,6 @@ pub(super) async fn serve() -> Result<()> {
             .split_whitespace()
             .map(str::to_owned)
             .collect(),
-        !env::var("ANALYTICS_WAL_SYNC").is_ok_and(|value| value == "false"),
     )?;
     let trusted_proxies = env::var("ANALYTICS_TRUSTED_PROXIES")
         .unwrap_or_default()
@@ -61,9 +60,7 @@ pub(super) async fn serve() -> Result<()> {
         .collect::<Result<Vec<_>, _>>()
         .context("invalid trusted proxy CIDR")?;
     anyhow::ensure!(
-        trusted_proxies
-            .iter()
-            .all(|network| network.prefix_len() != 0),
+        trusted_proxies.iter().all(|network| network.prefix_len() != 0),
         "trusting every proxy is not allowed"
     );
     tracing::info!(
@@ -75,12 +72,9 @@ pub(super) async fn serve() -> Result<()> {
     let bind = env::var("ANALYTICS_BIND").unwrap_or_else(|_| "127.0.0.1:3049".into());
     let listener = TcpListener::bind(bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "ingest listening");
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown())
-    .await?;
+    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(shutdown())
+        .await?;
     tracing::info!("ingest shut down");
     Ok(())
 }

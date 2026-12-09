@@ -1,5 +1,5 @@
 {{- range $sink, $_ := .Values.workers }}
-{{- if not (has $sink (list "clickhouse-json" "clickhouse" "mixpanel")) }}
+{{- if not (has $sink (list "clickhouse" "mixpanel")) }}
 {{- fail (printf "unsupported worker: %s" $sink) }}
 {{- end }}
 {{- end }}
@@ -61,14 +61,6 @@ spec:
           labelSelector:
             matchLabels:
               {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 14 }}
-      {{- $init := list }}
-      {{- range $sink, $_ := .Values.workers }}
-      {{- $init = concat $init (get $.Values.workerInitContainers $sink | default list) }}
-      {{- end }}
-      {{- with $init }}
-      initContainers:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
       containers:
         - name: event-relay
           image: {{ .Values.image | quote }}
@@ -77,10 +69,6 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           envFrom:
-            {{- with .Values.ingest.configMap }}
-            - configMapRef:
-                name: {{ . | quote }}
-            {{- end }}
             - secretRef:
                 name: {{ required "ingest needs a configuration Secret name" .Values.ingest.configSecret | quote }}
           env:
@@ -88,8 +76,6 @@ spec:
               value: {{ $walDir | quote }}
             - name: ANALYTICS_WAL_MAX_BYTES
               value: {{ .Values.wal.maxBytes | quote }}
-            - name: ANALYTICS_WAL_SYNC
-              value: {{ .Values.wal.sync | quote }}
             - name: ANALYTICS_WAL_CONSUMERS
               value: {{ keys .Values.workers | sortAlpha | join " " | quote }}
             {{- with .Values.logLevel }}
@@ -98,6 +84,8 @@ spec:
             {{- end }}
             - name: ANALYTICS_CORS_ORIGINS
               value: {{ .Values.ingest.corsOrigins | quote }}
+            - name: ANALYTICS_TRUSTED_PROXIES
+              value: {{ .Values.ingest.trustedProxies | quote }}
           ports:
             - name: http
               containerPort: 3049
@@ -152,10 +140,6 @@ spec:
         name: wal
         labels:
           {{- include "event-relay.selectorLabels" (dict "root" $ "component" "ingest") | nindent 10 }}
-        {{- with .Values.wal.annotations }}
-        annotations:
-          {{- toYaml . | nindent 10 }}
-        {{- end }}
       spec:
         accessModes: [ReadWriteOnce]
         {{- with .Values.wal.storageClassName }}

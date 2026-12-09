@@ -1,8 +1,17 @@
 {{- with .Values.ingress.host }}
-{{- if $.Values.ingress.traefik.enabled }}
-{{- $key := $.Values.ingress.traefik.writeKeyId }}
-{{- if and $key (not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9_-]*$" $key)) }}
-{{- fail "ingress.traefik.writeKeyId must be a browser key ID, not the full write key" }}
+{{- $keys := list }}
+{{- range $.Values.ingress.writeKeys }}
+{{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9_-]*$" .id) }}
+{{- fail "ingress.writeKeys[].id must be a browser key ID, not the full write key" }}
+{{- end }}
+{{- if and .origin (not (regexMatch "^https?://[a-zA-Z0-9.-]+(:[0-9]+)?$" .origin)) }}
+{{- fail "ingress.writeKeys[].origin must be a scheme and host, such as https://app.example.com" }}
+{{- end }}
+{{- $match := printf "HeaderRegexp(`X-Write-Key`, `^%s:`)" .id }}
+{{- if .origin }}
+{{- $match = printf "(Header(`Origin`, `%s`) && %s)" .origin $match }}
+{{- end }}
+{{- $keys = append $keys $match }}
 {{- end }}
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
@@ -12,7 +21,7 @@ metadata:
     {{- include "event-relay.labels" (dict "root" $ "component" "ingest") | nindent 4 }}
 spec:
   entryPoints:
-    {{- toYaml $.Values.ingress.traefik.entryPoints | nindent 4 }}
+    {{- toYaml $.Values.ingress.entryPoints | nindent 4 }}
   routes:
     - kind: Rule
       match: >-
@@ -20,40 +29,12 @@ spec:
         ((Method(`GET`) && Path(`/p.js`)) ||
         (PathRegexp(`^/api/s/(page|track|identify|group)$`) &&
         (Method(`OPTIONS`) ||
-        (Method(`POST`){{ if $key }} && HeaderRegexp(`X-Write-Key`, `^{{ $key }}:`){{ end }}))))
+        (Method(`POST`){{ with $keys }} && ({{ join " || " . }}){{ end }}))))
       services:
         - name: {{ $.Release.Name }}-ingest
-          port: http
+          port: 3049
   {{- with $.Values.ingress.tlsSecret }}
   tls:
     secretName: {{ . | quote }}
   {{- end }}
-{{- else }}
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: {{ $.Release.Name }}-ingest
-  labels:
-    {{- include "event-relay.labels" (dict "root" $ "component" "ingest") | nindent 4 }}
-spec:
-  {{- with $.Values.ingress.className }}
-  ingressClassName: {{ . | quote }}
-  {{- end }}
-  {{- if $.Values.ingress.tlsSecret }}
-  tls:
-    - hosts: [{{ . | quote }}]
-      secretName: {{ $.Values.ingress.tlsSecret | quote }}
-  {{- end }}
-  rules:
-    - host: {{ . | quote }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: {{ $.Release.Name }}-ingest
-                port:
-                  name: http
-{{- end }}
 {{- end }}
