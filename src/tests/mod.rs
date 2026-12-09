@@ -82,11 +82,13 @@ async fn ingest_contract() -> Result<()> {
         .request(reqwest::Method::OPTIONS, format!("{endpoint}/api/s/track"))
         .header("origin", "https://example.test")
         .header("access-control-request-method", "POST")
-        .header("access-control-request-headers", "content-type,x-write-key")
+        .header("access-control-request-headers", "baggage,content-type,sentry-trace,x-write-key")
         .send()
         .await?;
     assert_eq!(preflight.status(), StatusCode::OK);
     assert_eq!(preflight.headers()["access-control-allow-origin"], "https://example.test");
+    let allowed = preflight.headers()["access-control-allow-headers"].to_str()?;
+    assert!(["sentry-trace", "baggage"].iter().all(|h| allowed.split(',').any(|a| a.trim() == *h)));
     let sdk = client.get(format!("{endpoint}/p.js")).send().await?;
     assert_eq!(sdk.headers()["content-type"], "application/javascript");
     let etag = sdk.headers()["etag"].clone();

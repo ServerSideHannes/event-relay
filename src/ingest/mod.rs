@@ -96,6 +96,12 @@ pub(super) fn app(
             header::CACHE_CONTROL,
             "x-write-key".parse().unwrap(),
             "x-ip-policy".parse().unwrap(),
+            // Browser tracing (Sentry, OpenTelemetry) adds these to fetches it propagates to;
+            // a preflight that refuses them blocks the event.
+            "sentry-trace".parse().unwrap(),
+            "baggage".parse().unwrap(),
+            "traceparent".parse().unwrap(),
+            "tracestate".parse().unwrap(),
         ])
         .max_age(Duration::from_secs(86_400));
     Router::new()
