@@ -433,8 +433,12 @@ async fn local_delivery_contract() -> Result<()> {
     let mx_worker = prepare(&dir, &mixpanel_cursor, mix("local-primary")?);
     wait(&dir, &warehouse_cursor, 4).await?;
     wait(&dir, &mixpanel_cursor, 1).await?;
-    assert_eq!(sql(&ch, "SELECT count() FROM events").await?, "10");
+    assert_eq!(sql(&ch, "SELECT count() FROM events").await?, "16");
     assert_eq!(sql(&ch, "SELECT count() FROM events FINAL").await?, "8");
+    assert_eq!(
+        sql(&ch, "SELECT count() FROM system.parts WHERE database='default' AND table='events' AND active").await?,
+        "2"
+    );
     timeout(Duration::from_secs(3), async {
         while state.requests.lock().unwrap().len() < 2 {
             sleep(Duration::from_millis(40)).await;
