@@ -29,6 +29,13 @@ struct Record {
     events: Vec<Event>,
 }
 
+fn decode_record(payload: &[u8], at: Position) -> Result<Record> {
+    let record: Record = serde_json::from_slice(payload)
+        .with_context(|| format!("invalid log record at {}:{}", at.segment, at.offset))?;
+    ensure!(record.version == 1, "unsupported record version at {}:{}", at.segment, at.offset);
+    Ok(record)
+}
+
 pub enum Sink {
     ClickHouse(ClickHouse),
     Mixpanel(Mixpanel),
@@ -164,10 +171,14 @@ async fn terminated() {
 const POLL: Duration = Duration::from_millis(1);
 const IDLE_POLL: Duration = Duration::from_millis(10);
 const IDLE_AFTER: u32 = 200;
+const CLICKHOUSE_BATCH_WAIT: Duration = Duration::from_secs(2);
+const CLICKHOUSE_BATCH_RECORDS: u32 = 128;
+// ponytail: A whole WAL frame can overshoot the byte target. Add reader lookahead if a hard cap is needed.
+const CLICKHOUSE_BATCH_TARGET_BYTES: usize = 256 * 1024;
 // The durable cursor is replaced atomically and fsynced every SYNC_EVERY records or SYNC_AFTER, and whenever
-// the worker goes idle. Between those, every record is also written, without fsync, to a fixed-size live file:
-// it survives a process crash (so replay stays at the one in-flight record) but may be torn or lost on power
-// loss, in which case startup falls back to the durable file.
+// the worker goes idle. Between those, each delivery updates a fixed-size live file without fsync:
+// it survives a process crash but may be torn or lost on power loss, in which case startup falls back
+// to the durable file.
 const SYNC_EVERY: u32 = 32;
 const SYNC_AFTER: Duration = Duration::from_millis(100);
 const LIVE_SIZE: usize = 128;
@@ -212,12 +223,12 @@ impl Cursor {
         Ok(Self { path, live, pos, unsynced, synced_at: Instant::now(), _lock: lock })
     }
 
-    fn advance(&mut self, pos: Position) -> Result<()> {
+    fn advance(&mut self, pos: Position, records: u32) -> Result<()> {
         self.pos = pos;
         let mut line = serde_json::to_vec(&pos)?;
         line.resize(LIVE_SIZE, b' ');
         self.live.write_all_at(&line, 0)?;
-        self.unsynced += 1;
+        self.unsynced += records;
         if self.unsynced >= SYNC_EVERY || self.synced_at.elapsed() >= SYNC_AFTER {
             self.sync()?;
         }
@@ -243,7 +254,7 @@ impl Cursor {
 
 /// Tails the write-ahead log in `dir` for one sink. `name` identifies its cursor, which gates how
 /// long the log keeps delivered segments. The cursor advances after the sink acknowledges, so a
-/// crash replays at most the record in flight (at-least-once; the sinks deduplicate replays).
+/// crash can replay the in-flight delivery (at-least-once; the sinks deduplicate replays).
 pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, sink: Sink) -> Result<()> {
     ensure!(!sources.is_empty(), "at least one delivery source must be configured");
     let mut cursor = Cursor::open(dir, name, Reader::oldest(dir)?)?;
@@ -278,11 +289,14 @@ async fn deliver(
             continue;
         };
         idle = 0;
+        let mut record = decode_record(&payload, at)?;
         let at = format!("{}:{}", at.segment, at.offset);
-        let record: Record = serde_json::from_slice(&payload)
-            .with_context(|| format!("invalid log record at {at}"))?;
-        ensure!(record.version == 1, "unsupported record version at {at}");
+        let mut records = 1;
         if sources.contains(&record.source) {
+            if matches!(sink, Sink::ClickHouse(_)) {
+                records =
+                    batch_clickhouse(reader, sources, &mut record.events, payload.len()).await?;
+            }
             let mut backoff = Duration::from_millis(250);
             let mut attempts = 0u32;
             loop {
@@ -331,8 +345,35 @@ async fn deliver(
         } else {
             tracing::trace!(at, source = %record.source, "skipped record for unconfigured source");
         }
-        cursor.advance(reader.position())?;
+        cursor.advance(reader.position(), records)?;
     }
+}
+
+async fn batch_clickhouse(
+    reader: &mut Reader,
+    sources: &BTreeSet<String>,
+    events: &mut Vec<Event>,
+    mut bytes: usize,
+) -> Result<u32> {
+    let deadline = Instant::now() + CLICKHOUSE_BATCH_WAIT;
+    let mut records = 1;
+    while records < CLICKHOUSE_BATCH_RECORDS
+        && bytes < CLICKHOUSE_BATCH_TARGET_BYTES
+        && Instant::now() < deadline
+    {
+        let at = reader.position();
+        let Some(payload) = reader.next()? else {
+            sleep(IDLE_POLL.min(deadline.saturating_duration_since(Instant::now()))).await;
+            continue;
+        };
+        let record = decode_record(&payload, at)?;
+        if sources.contains(&record.source) {
+            events.extend(record.events);
+        }
+        records += 1;
+        bytes += payload.len();
+    }
+    Ok(records)
 }
 
 pub fn text<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
@@ -352,10 +393,10 @@ mod cursor_tests {
     fn a_killed_process_resumes_at_the_last_record_and_a_torn_live_file_falls_back() {
         let dir = scratch("cursor");
         let mut cursor = Cursor::open(&dir, "w", at(0)).unwrap();
-        cursor.advance(at(10)).unwrap();
+        cursor.advance(at(10), 1).unwrap();
         cursor.sync().unwrap();
         for offset in [20, 30, 40] {
-            cursor.advance(at(offset)).unwrap();
+            cursor.advance(at(offset), 1).unwrap();
         }
         assert_eq!(cursor.unsynced, 3, "records between syncs are not fsynced");
         drop(cursor);
@@ -382,7 +423,7 @@ mod cursor_tests {
         let dir = scratch("cursor-batch");
         let mut cursor = Cursor::open(&dir, "w", at(0)).unwrap();
         for n in 1..=u64::from(SYNC_EVERY) {
-            cursor.advance(at(n)).unwrap();
+            cursor.advance(at(n), 1).unwrap();
         }
         assert!(cursor.unsynced <= 1, "checkpointed after a batch of records");
         let durable: Position =
