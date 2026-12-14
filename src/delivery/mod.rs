@@ -14,13 +14,13 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, StatusCode, Url};
 use serde::Deserialize;
-use serde_json::{Map, Value};
 use tokio::time::sleep;
 
 use self::{clickhouse::ClickHouse, mixpanel::Mixpanel};
-use crate::wal::{Position, Reader};
-
-pub type Event = Map<String, Value>;
+use crate::{
+    Event, header_value, shutdown, text,
+    wal::{Position, Reader, sync_dir},
+};
 
 #[derive(Deserialize)]
 struct Record {
@@ -47,26 +47,6 @@ pub(super) struct DeliveryCounts {
     pub bot_filtered: usize,
     pub profile_updates: usize,
     pub unmapped_fields: usize,
-}
-
-impl Sink {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::ClickHouse(_) => "clickhouse",
-            Self::Mixpanel(_) => "mixpanel",
-        }
-    }
-
-    async fn deliver(&self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
-        match self {
-            Self::ClickHouse(sink) => Ok(DeliveryCounts {
-                written: events.len(),
-                unmapped_fields: sink.deliver(events).await?,
-                ..DeliveryCounts::default()
-            }),
-            Self::Mixpanel(sink) => sink.deliver(events).await,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -118,22 +98,16 @@ pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Respon
     if status.is_server_error()
         || matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT)
     {
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                v.parse::<u64>().ok().or_else(|| {
-                    let until = chrono::DateTime::parse_from_rfc2822(v).ok()?;
-                    Some((until.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
-                })
-            })
-            .map(Duration::from_secs);
+        let after = header_value(response.headers(), "retry-after");
+        let retry_after = after.parse().ok().map(Duration::from_secs).or_else(|| {
+            let until = chrono::DateTime::parse_from_rfc2822(after).ok()?;
+            let seconds = (until.timestamp() - chrono::Utc::now().timestamp()).max(0);
+            Some(Duration::from_secs(seconds as u64))
+        });
         tracing::warn!(%status, ?retry_after, ?clickhouse_code, "sink returned retryable status");
-        let reason = if status == StatusCode::TOO_MANY_REQUESTS {
-            "HTTP rate limit"
-        } else {
-            "transient sink HTTP error"
+        let reason = match status {
+            StatusCode::TOO_MANY_REQUESTS => "HTTP rate limit",
+            _ => "transient sink HTTP error",
         };
         return Err(Failure::Retry(reason, retry_after));
     }
@@ -145,40 +119,43 @@ pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Respon
 }
 
 fn clickhouse_exception_code(response: &Response) -> Option<u32> {
-    response.headers().get("x-clickhouse-exception-code")?.to_str().ok()?.parse().ok()
+    header_value(response.headers(), "x-clickhouse-exception-code").parse().ok()
 }
 
 pub async fn from_env(kind: &str) -> Result<()> {
     let source_list = env::var("ANALYTICS_DELIVERY_SOURCES")?;
     let sources = source_list.split_whitespace().map(str::to_owned).collect();
+    let url = env::var("ANALYTICS_SINK_URL")?;
+    let prefix = kind.to_ascii_uppercase();
+    let setting = |key: &str| env::var(format!("ANALYTICS_{prefix}_{key}"));
     let sink = match kind {
-        "clickhouse" => Sink::ClickHouse(ClickHouse::from_env()?),
-        "mixpanel" => Sink::Mixpanel(Mixpanel::from_env()?),
+        "clickhouse" => {
+            let auth = match setting("USER") {
+                Ok(user) => Some((user, setting("PASSWORD")?)),
+                Err(_) => None,
+            };
+            let prefixes = setting("STRING_COLUMN_PREFIXES").unwrap_or_default();
+            let ch = ClickHouse::new(&url, setting("DATABASE")?, setting("TABLE")?, auth)?;
+            Sink::ClickHouse(ch.with_string_column_prefixes(&prefixes)?)
+        }
+        "mixpanel" => Sink::Mixpanel(Mixpanel::new(
+            &url,
+            setting("PROJECT_ID")?,
+            setting("TOKEN")?,
+            (setting("USER")?, setting("PASSWORD")?),
+            setting("GROUP_KEY")?,
+        )?),
         _ => bail!("expected deliver clickhouse or mixpanel"),
     };
     run(Path::new(&env::var("ANALYTICS_WAL_DIR")?), kind, sources, sink).await
-}
-
-async fn terminated() {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("SIGTERM handler");
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
 }
 
 const POLL: Duration = Duration::from_millis(1);
 const IDLE_POLL: Duration = Duration::from_millis(10);
 const IDLE_AFTER: u32 = 200;
 const CLICKHOUSE_BATCH_WAIT: Duration = Duration::from_secs(2);
-const CLICKHOUSE_BATCH_RECORDS: u32 = 128;
-// ponytail: A whole WAL frame can overshoot the byte target. Add reader lookahead if a hard cap is needed.
-const CLICKHOUSE_BATCH_TARGET_BYTES: usize = 256 * 1024;
-// The durable cursor is replaced atomically and fsynced every SYNC_EVERY records or SYNC_AFTER, and whenever
-// the worker goes idle. Between those, each delivery updates a fixed-size live file without fsync:
-// it survives a process crash but may be torn or lost on power loss, in which case startup falls back
-// to the durable file.
+const BATCH_RECORDS: u32 = 128;
+const BATCH_BYTES: usize = 256 * 1024;
 const SYNC_EVERY: u32 = 32;
 const SYNC_AFTER: Duration = Duration::from_millis(100);
 const LIVE_SIZE: usize = 128;
@@ -192,17 +169,11 @@ struct Cursor {
     _lock: File,
 }
 
-fn suffixed(path: &Path, extension: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(extension);
-    name.into()
-}
-
 impl Cursor {
     fn open(dir: &Path, name: &str, fresh: Position) -> Result<Self> {
         let path = dir.join(format!("{name}.cursor"));
         let open = |path| OpenOptions::new().write(true).create(true).truncate(false).open(path);
-        let lock = open(suffixed(&path, ".lock"))?;
+        let lock = open(path.with_added_extension("lock"))?;
         lock.try_lock().context("cursor already in use")?;
         let (mut pos, mut unsynced) = match fs::read(&path) {
             Ok(raw) => {
@@ -211,7 +182,7 @@ impl Cursor {
             Err(error) if error.kind() == ErrorKind::NotFound => (fresh, 1),
             Err(error) => return Err(error.into()),
         };
-        let live_path = suffixed(&path, ".live");
+        let live_path = path.with_added_extension("live");
         if let Some(live) = fs::read(&live_path)
             .ok()
             .and_then(|raw| serde_json::from_slice::<Position>(&raw).ok())
@@ -239,13 +210,12 @@ impl Cursor {
         if self.unsynced == 0 {
             return Ok(());
         }
-        let tmp = suffixed(&self.path, ".tmp");
+        let tmp = self.path.with_added_extension("tmp");
         let mut file = File::create(&tmp)?;
-        serde_json::to_writer(&mut file, &self.pos)?;
-        file.flush()?;
+        file.write_all(&serde_json::to_vec(&self.pos)?)?;
         file.sync_all()?;
         fs::rename(tmp, &self.path)?;
-        File::open(self.path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+        sync_dir(self.path.parent().unwrap())?;
         self.unsynced = 0;
         self.synced_at = Instant::now();
         Ok(())
@@ -255,129 +225,141 @@ impl Cursor {
 /// Tails the write-ahead log in `dir` for one sink. `name` identifies its cursor, which gates how
 /// long the log keeps delivered segments. The cursor advances after the sink acknowledges, so a
 /// crash can replay the in-flight delivery (at-least-once; the sinks deduplicate replays).
-pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, sink: Sink) -> Result<()> {
+pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, mut sink: Sink) -> Result<()> {
     ensure!(!sources.is_empty(), "at least one delivery source must be configured");
     let mut cursor = Cursor::open(dir, name, Reader::oldest(dir)?)?;
-    let mut reader = Reader::new(dir, cursor.pos);
-    let sink_name = sink.name();
-    tracing::info!(sink = sink_name, sources = ?sources, segment = cursor.pos.segment, offset = cursor.pos.offset, "delivery started");
+    let reader = Reader::new(dir, cursor.pos);
     let result = tokio::select! {
-        result = deliver(&mut cursor, &mut reader, &sources, &sink) => result,
-        () = terminated() => {
-            tracing::info!("shutdown requested, saving the delivery cursor");
-            Ok(())
-        }
+        result = deliver(&mut cursor, reader, &sources, &mut sink) => result,
+        () = shutdown() => Ok(()),
     };
-    let _ = cursor.sync();
+    cursor.sync()?;
     result
 }
 
 async fn deliver(
     cursor: &mut Cursor,
-    reader: &mut Reader,
+    mut reader: Reader,
     sources: &BTreeSet<String>,
-    sink: &Sink,
+    sink: &mut Sink,
 ) -> Result<()> {
-    let sink_name = sink.name();
-    let mut idle = 0_u32;
+    let (sink_name, max_records, max_bytes) = match sink {
+        Sink::ClickHouse(_) => ("clickhouse", 4096, 2 * 1024 * 1024),
+        Sink::Mixpanel(_) => ("mixpanel", mixpanel::MAX_IMPORT_EVENTS as u32, 1024 * 1024),
+    };
+    let Position { segment, offset } = cursor.pos;
+    tracing::info!(sink = sink_name, ?sources, segment, offset, "delivery started");
+    let mixpanel = matches!(sink, Sink::Mixpanel(_));
+    let mut idle = 0u32;
+    let mut last_full = false;
+    let mut events = Vec::new();
     loop {
-        let at = reader.position();
-        let Some(payload) = reader.next()? else {
+        let start = reader.position();
+        let draining = last_full && idle < IDLE_AFTER;
+        let deadline = Instant::now() + if draining { SYNC_AFTER } else { CLICKHOUSE_BATCH_WAIT };
+        let (mut records, mut bytes) = (0, 0);
+        let mut waited = false;
+        events.clear();
+        while records < max_records && bytes < max_bytes && Instant::now() < deadline {
+            let at = reader.position();
+            let Some(payload) = reader.peek()? else {
+                let wait = match draining {
+                    _ if records == 0 => break,
+                    true if waited => break,
+                    true => 2 * IDLE_POLL,
+                    false if mixpanel || last_full => break,
+                    false => IDLE_POLL,
+                };
+                waited = true;
+                sleep(wait.min(deadline.saturating_duration_since(Instant::now()))).await;
+                continue;
+            };
+            waited = false;
+            if records > 0 && bytes + payload.len() > max_bytes {
+                break;
+            }
+            let record = decode_record(payload, at)?;
+            let selected = sources.contains(&record.source);
+            let separate = mixpanel
+                && selected
+                && record.events.iter().any(|e| !matches!(text(e, "type"), Some("track" | "page")));
+            if separate && records > 0 {
+                break;
+            }
+            records += 1;
+            bytes += payload.len();
+            last_full = records >= BATCH_RECORDS || bytes >= BATCH_BYTES;
+            reader.consume();
+            if selected {
+                events.extend(record.events);
+            } else {
+                tracing::trace!(source = %record.source, "skipped record for unconfigured source");
+            }
+            if separate || events.is_empty() {
+                break;
+            }
+        }
+        if records == 0 {
+            if reader.position() != cursor.pos {
+                cursor.advance(reader.position(), 1)?;
+            }
             cursor.sync()?;
             idle = idle.saturating_add(1);
             sleep(if idle < IDLE_AFTER { POLL } else { IDLE_POLL }).await;
             continue;
-        };
+        }
         idle = 0;
-        let mut record = decode_record(&payload, at)?;
-        let at = format!("{}:{}", at.segment, at.offset);
-        let mut records = 1;
-        if sources.contains(&record.source) {
-            if matches!(sink, Sink::ClickHouse(_)) {
-                records =
-                    batch_clickhouse(reader, sources, &mut record.events, payload.len()).await?;
-            }
-            let mut backoff = Duration::from_millis(250);
-            let mut attempts = 0u32;
-            loop {
-                match sink.deliver(&record.events).await {
-                    Ok(counts) => {
-                        if attempts > 0 {
-                            tracing::info!(at, sink = sink_name, attempts, "delivery recovered");
-                        }
-                        tracing::debug!(
-                            at,
-                            sink = sink_name,
-                            source = %record.source,
-                            processed = record.events.len(),
-                            written = counts.written,
-                            bot_filtered = counts.bot_filtered,
-                            profile_updates = counts.profile_updates,
-                            unmapped_fields = counts.unmapped_fields,
-                            "delivered"
-                        );
-                        break;
+        if events.is_empty() {
+            cursor.advance(reader.position(), records)?;
+            continue;
+        }
+        let at = format!("{}:{}", start.segment, start.offset);
+        let mut backoff = Duration::from_millis(250);
+        for attempts in 0u64.. {
+            let result = match sink {
+                Sink::ClickHouse(ch) => ch.deliver(&events).await,
+                Sink::Mixpanel(mp) => mp.deliver(&events).await,
+            };
+            match result {
+                Ok(DeliveryCounts { written, bot_filtered, profile_updates, unmapped_fields }) => {
+                    if attempts > 0 {
+                        tracing::info!(at, sink = sink_name, attempts, "delivery recovered");
                     }
-                    Err(Failure::Retry(reason, retry_after)) => {
-                        attempts += 1;
-                        let delay = backoff.max(retry_after.unwrap_or_default());
-                        tracing::warn!(
-                            at,
-                            sink = sink_name,
-                            source = %record.source,
-                            attempts,
-                            reason,
-                            ?delay,
-                            "delivery failed, retrying"
-                        );
-                        cursor.sync()?;
-                        sleep(delay).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
-                    }
-                    Err(Failure::Stop(error)) => {
-                        return Err(error.context(format!(
-                            "delivery stopped at {at} (sink={sink_name}, source={})",
-                            record.source
-                        )));
-                    }
+                    tracing::debug!(
+                        at,
+                        sink = sink_name,
+                        records,
+                        processed = events.len(),
+                        written,
+                        bot_filtered,
+                        profile_updates,
+                        unmapped_fields,
+                        "delivered"
+                    );
+                    break;
+                }
+                Err(Failure::Retry(reason, retry_after)) => {
+                    let delay = backoff.max(retry_after.unwrap_or_default());
+                    tracing::warn!(
+                        at,
+                        sink = sink_name,
+                        attempts = attempts + 1,
+                        reason,
+                        ?delay,
+                        "delivery failed, retrying"
+                    );
+                    cursor.sync()?;
+                    sleep(delay).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+                Err(Failure::Stop(error)) => {
+                    return Err(error)
+                        .with_context(|| format!("delivery stopped at {at} (sink={sink_name})"));
                 }
             }
-        } else {
-            tracing::trace!(at, source = %record.source, "skipped record for unconfigured source");
         }
         cursor.advance(reader.position(), records)?;
     }
-}
-
-async fn batch_clickhouse(
-    reader: &mut Reader,
-    sources: &BTreeSet<String>,
-    events: &mut Vec<Event>,
-    mut bytes: usize,
-) -> Result<u32> {
-    let deadline = Instant::now() + CLICKHOUSE_BATCH_WAIT;
-    let mut records = 1;
-    while records < CLICKHOUSE_BATCH_RECORDS
-        && bytes < CLICKHOUSE_BATCH_TARGET_BYTES
-        && Instant::now() < deadline
-    {
-        let at = reader.position();
-        let Some(payload) = reader.next()? else {
-            sleep(IDLE_POLL.min(deadline.saturating_duration_since(Instant::now()))).await;
-            continue;
-        };
-        let record = decode_record(&payload, at)?;
-        if sources.contains(&record.source) {
-            events.extend(record.events);
-        }
-        records += 1;
-        bytes += payload.len();
-    }
-    Ok(records)
-}
-
-pub fn text<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
-    event.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]

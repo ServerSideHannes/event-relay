@@ -25,7 +25,8 @@ use tokio::{
 };
 
 use crate::{
-    delivery::{self, Event, Sink, clickhouse::ClickHouse, mixpanel::Mixpanel},
+    Event,
+    delivery::{self, Sink, clickhouse::ClickHouse, mixpanel::Mixpanel},
     wal::{Position, Reader, Wal},
 };
 
@@ -182,6 +183,18 @@ async fn append(stream: &Wal, source: &str, mut events: Vec<Value>) -> Result<()
     stream.publish(serde_json::to_vec(&json!({"version":1,"source":source,"events":events}))?).await
 }
 
+async fn queue(stream: &Arc<Wal>, events: impl Iterator<Item = Value>) -> Result<()> {
+    let mut jobs = tokio::task::JoinSet::new();
+    for item in events {
+        let log = stream.clone();
+        jobs.spawn(async move { append(&log, "app", vec![item]).await });
+    }
+    while let Some(result) = jobs.join_next().await {
+        result??;
+    }
+    Ok(())
+}
+
 const SCHEMA: &str = r#"
     timestamp DateTime64(6,'UTC'), received_at DateTime64(6,'UTC'), message_id String,
     type String, event String, user_id String, anonymous_id String, group_id String,
@@ -267,6 +280,7 @@ async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Resul
     worker.abort();
     server.abort();
 
+    assert_eq!(state.requests.lock().unwrap().len(), 2, "one import per backlog");
     let mut delivered: Vec<String> = state
         .requests
         .lock()
@@ -280,6 +294,62 @@ async fn synced_acks_and_delivery_survive_restarts_without_clickhouse() -> Resul
     delivered.sort();
     delivered.dedup();
     assert_eq!(delivered.len(), 7, "all seven events are distinct");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixpanel_drains_more_than_512_queued_records_in_one_import() -> Result<()> {
+    let (state, url, server) = serve_mock(String::new(), 2).await?;
+    let dir = crate::wal::scratch("mixpanel-burst");
+    let stream = Arc::new(Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?);
+    let events = (0..600).map(|i| json!({"type":"page","userId":"u","messageId":i.to_string()}));
+    queue(&stream, events).await?;
+    let worker = prepare(&dir, "mixpanel", Sink::Mixpanel(mixpanel_sink(&url, "local-burst")?));
+    wait(&dir, "mixpanel", 600).await?;
+    worker.abort();
+    server.abort();
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1.as_array().unwrap().len(), 600);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixpanel_splits_large_server_records_at_the_import_limit() -> Result<()> {
+    let (state, url, server) = serve_mock(String::new(), 2).await?;
+    let sink = mixpanel_sink(&url, "local-large")?;
+    let event: Event = serde_json::from_value(json!({"type":"page","userId":"u","messageId":"m",
+        "timestamp":"2026-01-02T03:04:05Z","receivedAt":"2026-01-02T03:04:06Z"}))?;
+    assert_eq!(sink.deliver(&vec![event; 2001]).await.unwrap().written, 2001);
+    server.abort();
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(
+        requests.iter().map(|(_, b)| b.as_array().unwrap().len()).collect::<Vec<_>>(),
+        [2000, 1]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixpanel_checkpoints_tracks_before_a_rejected_profile() -> Result<()> {
+    let (state, url, server) = serve_mock(String::new(), 3).await?;
+    let dir = crate::wal::scratch("profile");
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?;
+    for id in ["first", "second"] {
+        append(&log, "app", vec![json!({"type":"track","event":id,"messageId":id,"userId":"u"})])
+            .await?;
+    }
+    append(&log, "app", vec![json!({"type":"group","groupId":"g"})]).await?;
+    let worker = prepare(&dir, "mixpanel", Sink::Mixpanel(mixpanel_sink(&url, "local-group")?));
+    let err = timeout(Duration::from_secs(5), worker).await??.unwrap_err();
+    assert!(format!("{err:#}").contains("rejected a profile update"));
+    assert_eq!(next(&dir, "mixpanel"), Some(2));
+    server.abort();
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].1[0]["event"], "first");
+    assert_eq!(requests[0].1[1]["event"], "second");
+    assert_eq!(requests[1].0, "groups");
     Ok(())
 }
 
@@ -360,6 +430,23 @@ async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
     assert_eq!(rows[2]["credits_cost"], 7);
     assert_eq!(rows[2]["flag"], 1);
     assert_eq!(rows[2]["unmapped_column_count"], 0);
+
+    sql(&ch, &format!("SYSTEM STOP MERGES default.{table}")).await?;
+    let parts = format!(
+        "SELECT count() FROM system.parts WHERE active AND database='default' AND table='{table}'"
+    );
+    let before: usize = sql(&ch, &parts).await?.parse()?;
+    let stream = Arc::new(stream);
+    queue(&stream, (0..300).map(|i| event("queued", json!({"credits_cost":i})))).await?;
+    let worker = prepare(&dir, &group, Sink::ClickHouse(new_sink()?));
+    wait(&dir, &group, 303).await?;
+    append(&stream, "app", vec![event("tail", json!({}))]).await?;
+    timeout(Duration::from_millis(1500), wait(&dir, &group, 304))
+        .await
+        .context("a burst tail must not wait for the full two-second window")??;
+    worker.abort();
+    assert_eq!(sql(&ch, &parts).await?.parse::<usize>()?, before + 2);
+    assert_eq!(sql(&ch, &format!("SELECT count(), uniqExact(credits_cost) FROM default.{table} WHERE message_id='queued'")).await?, "300\t300");
     Ok(())
 }
 

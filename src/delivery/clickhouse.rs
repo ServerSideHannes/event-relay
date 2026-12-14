@@ -1,19 +1,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use reqwest::{Client, RequestBuilder, Url};
-use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::Mutex;
 
 use super::{
-    DeliveryResult, Event, Failure, accepted, clickhouse_exception_code, endpoint, http, text,
+    DeliveryCounts, DeliveryResult, Event, Failure, accepted, clickhouse_exception_code, endpoint,
+    http, text,
 };
+use crate::take_object;
 
 pub struct ClickHouse {
     url: Url,
@@ -22,7 +21,8 @@ pub struct ClickHouse {
     client: Client,
     auth: Option<(String, String)>,
     string_column_prefixes: Vec<String>,
-    columns: Mutex<Option<Schema>>,
+    columns: BTreeMap<String, String>,
+    checked_at: Option<Instant>,
 }
 
 const MAX_MANAGED_COLUMNS: usize = 64;
@@ -30,36 +30,7 @@ const SCHEMA_REFRESH: Duration = Duration::from_secs(30);
 const UNMAPPED: &str = "_unmapped_data";
 const UNMAPPED_COUNT: &str = "unmapped_column_count";
 
-struct Schema {
-    columns: BTreeMap<String, String>,
-    checked_at: Instant,
-}
-
-#[derive(Deserialize)]
-struct Column {
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-}
-
 impl ClickHouse {
-    pub fn from_env() -> Result<Self> {
-        Self::new(
-            &env::var("ANALYTICS_SINK_URL")?,
-            env::var("ANALYTICS_CLICKHOUSE_DATABASE")?,
-            env::var("ANALYTICS_CLICKHOUSE_TABLE")?,
-            env::var("ANALYTICS_CLICKHOUSE_USER")
-                .ok()
-                .map(|user| {
-                    Ok::<_, env::VarError>((user, env::var("ANALYTICS_CLICKHOUSE_PASSWORD")?))
-                })
-                .transpose()?,
-        )?
-        .with_string_column_prefixes(
-            &env::var("ANALYTICS_CLICKHOUSE_STRING_COLUMN_PREFIXES").unwrap_or_default(),
-        )
-    }
-
     pub fn new(
         url: &str,
         database: String,
@@ -79,7 +50,8 @@ impl ClickHouse {
             client: http()?,
             auth,
             string_column_prefixes: Vec::new(),
-            columns: Mutex::new(None),
+            columns: BTreeMap::new(),
+            checked_at: None,
         })
     }
 
@@ -94,15 +66,19 @@ impl ClickHouse {
         Ok(self)
     }
 
-    pub async fn deliver(&self, events: &[Event]) -> DeliveryResult<usize> {
-        if events.is_empty() {
-            return Ok(0);
+    pub async fn deliver(&mut self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
+        let mut rows = events.iter().map(row);
+        let mut prepared = Vec::new();
+        if !self.string_column_prefixes.is_empty() {
+            prepared = rows.by_ref().collect::<Result<_>>()?;
         }
-        let mut rows = events.iter().map(row).collect::<Result<Vec<_>>>()?;
-        let unmapped_fields = self.prepare_rows(&mut rows).await?;
+        self.prepare_columns(&prepared).await?;
         let mut body = Vec::new();
-        for row in &rows {
-            serde_json::to_writer(&mut body, row).context("could not encode warehouse row")?;
+        let mut unmapped_fields = 0;
+        for row in prepared.into_iter().map(Ok).chain(rows) {
+            let mut row = row?;
+            unmapped_fields += preserve_unmapped(&mut row, &self.columns)?;
+            serde_json::to_writer(&mut body, &row).context("could not encode warehouse row")?;
             body.push(b'\n');
         }
         let sql = format!("INSERT INTO `{}`.`{}` FORMAT JSONEachRow", self.database, self.table);
@@ -117,7 +93,7 @@ impl ClickHouse {
                 .body(body),
         )
         .await?;
-        Ok(unmapped_fields)
+        Ok(DeliveryCounts { written: events.len(), unmapped_fields, ..DeliveryCounts::default() })
     }
 
     fn request(&self) -> RequestBuilder {
@@ -133,59 +109,49 @@ impl ClickHouse {
         self.string_column_prefixes.iter().any(|prefix| name.starts_with(prefix))
     }
 
-    async fn prepare_rows(&self, rows: &mut [Event]) -> DeliveryResult<usize> {
-        let mut cache = self.columns.lock().await;
-        if cache.as_ref().is_none_or(|schema| schema.checked_at.elapsed() >= SCHEMA_REFRESH) {
-            let columns = self.load_columns().await?;
-            if columns.is_empty() {
-                return Err(anyhow::anyhow!("ClickHouse destination has no visible columns").into());
+    async fn prepare_columns(&mut self, rows: &[Event]) -> DeliveryResult<()> {
+        if self.checked_at.is_none_or(|t| t.elapsed() >= SCHEMA_REFRESH) {
+            self.columns = self.load_columns().await?;
+            if !self.columns.get(UNMAPPED).is_some_and(|kind| kind == "String") {
+                return Err(
+                    anyhow::anyhow!("ClickHouse fallback requires _unmapped_data String").into()
+                );
             }
-            *cache = Some(Schema { columns, checked_at: Instant::now() });
+            self.checked_at = Some(Instant::now());
         }
-        let known = &mut cache.as_mut().unwrap().columns;
-        if !known.get(UNMAPPED).is_some_and(|kind| kind == "String") {
-            return Err(
-                anyhow::anyhow!("ClickHouse fallback requires _unmapped_data String").into()
-            );
+        if rows.is_empty() {
+            return Ok(());
         }
-
-        let additions: BTreeSet<&str> = rows
-            .iter()
-            .flat_map(|row| row.iter())
-            .filter(|(name, value)| {
-                !known.contains_key(*name)
-                    && self.manages(name)
-                    && column_identifier(name)
-                    && value.is_string()
-                    && *name != UNMAPPED_COUNT
-            })
-            .map(|(name, _)| name.as_str())
-            .collect();
+        let room = MAX_MANAGED_COLUMNS
+            .saturating_sub(self.columns.keys().filter(|n| self.manages(n)).count());
+        let mut names = BTreeSet::new();
+        for (name, value) in rows.iter().flatten() {
+            if value.is_string()
+                && self.manages(name)
+                && name != UNMAPPED_COUNT
+                && column_identifier(name)
+                && !self.columns.contains_key(name)
+            {
+                names.insert(name.as_str());
+            }
+        }
+        let additions: Vec<_> = names.into_iter().take(room).collect();
         if !additions.is_empty() {
-            let room = MAX_MANAGED_COLUMNS
-                .saturating_sub(known.keys().filter(|name| self.manages(name)).count());
-            let additions = additions.into_iter().take(room).collect::<Vec<_>>();
-            if !additions.is_empty() {
-                let changes = additions
-                    .iter()
-                    .map(|name| format!("ADD COLUMN IF NOT EXISTS `{name}` String"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!("ALTER TABLE `{}`.`{}` {changes}", self.database, self.table);
-                command(self.request().query(&[("alter_sync", "2")]).body(sql)).await?;
-                tracing::info!(table = %self.table, columns = ?additions, "added ClickHouse String columns");
-                known.extend(additions.into_iter().map(|name| (name.into(), "String".into())));
-            }
+            let changes = additions
+                .iter()
+                .map(|name| format!("ADD COLUMN IF NOT EXISTS `{name}` String"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("ALTER TABLE `{}`.`{}` {changes}", self.database, self.table);
+            command(self.request().query(&[("alter_sync", "2")]).body(sql)).await?;
+            tracing::info!(table = %self.table, columns = ?additions, "added ClickHouse String columns");
+            self.columns.extend(additions.into_iter().map(|name| (name.into(), "String".into())));
         }
-        let mut total = 0;
-        for row in rows {
-            total += preserve_unmapped(row, known)?;
-        }
-        Ok(total)
+        Ok(())
     }
 
     async fn load_columns(&self) -> DeliveryResult<BTreeMap<String, String>> {
-        let sql = "SELECT name, type FROM system.columns WHERE database = {db:String} AND table = {tbl:String} FORMAT JSONEachRow";
+        let sql = "SELECT name, type FROM system.columns WHERE database = {db:String} AND table = {tbl:String} FORMAT JSONCompactEachRow";
         let response = body(
             self.request()
                 .query(&[("param_db", self.database.as_str()), ("param_tbl", self.table.as_str())])
@@ -193,8 +159,7 @@ impl ClickHouse {
         )
         .await?;
         Ok(serde_json::Deserializer::from_slice(&response)
-            .into_iter::<Column>()
-            .map(|column| column.map(|column| (column.name, column.kind)))
+            .into_iter::<(String, String)>()
             .collect::<Result<_, _>>()
             .context("invalid ClickHouse column metadata")?)
     }
@@ -202,24 +167,22 @@ impl ClickHouse {
 
 fn preserve_unmapped(row: &mut Event, columns: &BTreeMap<String, String>) -> Result<usize> {
     let mut unmapped = Event::new();
-    for (name, mut value) in std::mem::take(row) {
-        if !matches!(name.as_str(), UNMAPPED | UNMAPPED_COUNT)
-            && columns.get(&name).is_some_and(|kind| coerce(kind, &mut value))
-        {
-            row.insert(name, value);
-        } else {
-            ensure!(
-                !matches!(
-                    name.as_str(),
-                    "message_id" | "timestamp" | "received_at" | "sent_at" | "type"
-                ),
-                "required ClickHouse column {name} is missing or incompatible"
-            );
-            unmapped.insert(name, value);
+    row.retain(|name, value| {
+        let keep = !matches!(name.as_str(), UNMAPPED | UNMAPPED_COUNT)
+            && columns.get(name).is_some_and(|kind| coerce(kind, value));
+        if !keep {
+            unmapped.insert(name.clone(), value.take());
         }
-    }
+        keep
+    });
     let count = unmapped.len();
     if count > 0 {
+        for name in ["message_id", "timestamp", "received_at", "sent_at", "type"] {
+            ensure!(
+                !unmapped.contains_key(name),
+                "required ClickHouse column {name} is missing or incompatible"
+            );
+        }
         row.insert(UNMAPPED.into(), Value::String(serde_json::to_string(&unmapped)?));
         if columns.get(UNMAPPED_COUNT).is_some_and(|kind| kind == "Int64") {
             row.insert(UNMAPPED_COUNT.into(), Value::from(count));
@@ -231,29 +194,20 @@ fn preserve_unmapped(row: &mut Event, columns: &BTreeMap<String, String>) -> Res
 fn coerce(kind: &str, value: &mut Value) -> bool {
     let kind =
         kind.strip_prefix("Nullable(").and_then(|kind| kind.strip_suffix(')')).unwrap_or(kind);
-    match kind {
+    let bits = match kind {
         "String" => return value.is_string(),
         "Float32" | "Float64" => {
             return value.is_number()
                 || value.as_str().is_some_and(|s| s.parse::<f64>().is_ok_and(f64::is_finite));
         }
         "Bool" => return value.is_boolean() || value.as_u64().is_some_and(|n| n <= 1),
-        _ => {}
-    }
-    let (width, signed) = if let Some(width) = kind.strip_prefix("Int") {
-        (width, true)
-    } else if let Some(width) = kind.strip_prefix("UInt") {
-        (width, false)
-    } else {
-        return true;
-    };
-    let bits = match width {
-        "8" => 8,
-        "16" => 16,
-        "32" => 32,
-        "64" => 64,
+        "Int8" | "UInt8" => 8,
+        "Int16" | "UInt16" => 16,
+        "Int32" | "UInt32" => 32,
+        "Int64" | "UInt64" => 64,
         _ => return true,
     };
+    let signed = kind.starts_with('I');
     let n = value
         .as_i64()
         .map(i128::from)
@@ -270,13 +224,11 @@ fn coerce(kind: &str, value: &mut Value) -> bool {
         return false;
     };
     let limit = 1_i128 << (bits - usize::from(signed));
-    if signed && (-limit..limit).contains(&n) {
-        *value = Value::from(n as i64);
-    } else if !signed && (0..limit).contains(&n) {
-        *value = Value::from(n as u64);
-    } else {
+    let min = if signed { -limit } else { 0 };
+    if !(min..limit).contains(&n) {
         return false;
     }
+    *value = if signed { Value::from(n as i64) } else { Value::from(n as u64) };
     true
 }
 
@@ -311,64 +263,51 @@ fn row(event: &Event) -> Result<Event> {
         text(event, "messageId").is_some() && text(event, "timestamp").is_some(),
         "missing warehouse identity"
     );
-    let mut context = event.get("context").and_then(Value::as_object).cloned().unwrap_or_default();
-    let mut properties =
-        event.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut event = event.clone();
+    let mut context = take_object(&mut event, "context");
+    let mut properties = take_object(&mut event, "properties");
+    let traits = event.remove("traits");
     if kind == "group" {
-        if let Some(traits) = event.get("traits") {
-            context.insert("group".into(), traits.clone());
+        if let Some(traits) = traits {
+            context.insert("group".into(), traits);
         }
-        if let Some(group) = text(event, "groupId") {
-            context.insert("groupId".into(), Value::String(group.into()));
+        if let Some(Value::String(id)) = event.remove("groupId")
+            && !id.is_empty()
+        {
+            context.insert("groupId".into(), id.into());
         }
     } else {
-        let mut traits = context
-            .remove("traits")
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default();
-        let other_traits = if kind == "track" {
-            properties.remove("traits")
-        } else {
-            event.get("traits").cloned()
-        };
-        if let Some(Value::Object(other)) = other_traits {
+        let other = if kind == "track" { properties.remove("traits") } else { traits };
+        let mut traits = take_object(&mut context, "traits");
+        if let Some(Value::Object(other)) = other {
             traits.extend(other);
         }
-        if !context.contains_key("groupId")
-            && let Some(group) = traits.remove("groupId")
-        {
-            context.insert("groupId".into(), group);
+        if let Some(group) = traits.remove("groupId") {
+            context.entry("groupId").or_insert(group);
         }
-        traits.remove("groupId");
         context.insert("traits".into(), Value::Object(traits));
     }
-    for (key, value) in event {
-        if !matches!(key.as_str(), "context" | "properties" | "traits")
-            && !(kind == "group" && key == "groupId")
-        {
-            properties.insert(key.clone(), value.clone());
-        }
-    }
+    properties.extend(event);
     properties.insert("context".into(), Value::Object(context));
-    let mut output = Event::new();
-    flatten("", &properties, &mut output)?;
+    let mut output = Event::with_capacity(properties.len());
+    flatten("", properties, &mut output)?;
     Ok(output)
 }
 
-fn flatten(prefix: &str, event: &Event, output: &mut Event) -> Result<()> {
+fn flatten(prefix: &str, event: Event, output: &mut Event) -> Result<()> {
     for (key, value) in event {
         if key.starts_with("__") || value.is_null() {
             continue;
         }
-        let name = snake(key);
+        let name = snake(&key);
         let key = if prefix.is_empty() { name } else { format!("{prefix}_{name}") };
         if let Value::Object(nested) = value {
             flatten(&key, nested, output)?;
         } else {
             let value = if value.is_array() {
-                Value::String(serde_json::to_string(value)?)
+                Value::String(serde_json::to_string(&value)?)
             } else {
-                value.clone()
+                value
             };
             ensure!(
                 output.insert(key, value).is_none(),
@@ -380,7 +319,7 @@ fn flatten(prefix: &str, event: &Event, output: &mut Event) -> Result<()> {
 }
 
 fn snake(key: &str) -> String {
-    let mut result = String::new();
+    let mut result = String::with_capacity(key.len());
     let mut letter = false;
     for ch in key.chars() {
         if ch.is_ascii_uppercase() && letter {

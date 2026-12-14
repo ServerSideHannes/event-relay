@@ -1,5 +1,3 @@
-use std::env;
-
 use anyhow::{Context, Result, ensure};
 use chrono::DateTime;
 use reqwest::{Client, Url};
@@ -7,6 +5,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{DeliveryCounts, DeliveryResult, Event, Failure, accepted, endpoint, http, text};
+
+pub(super) const MAX_IMPORT_EVENTS: usize = 2000;
 
 pub struct Mixpanel {
     url: Url,
@@ -18,16 +18,6 @@ pub struct Mixpanel {
 }
 
 impl Mixpanel {
-    pub fn from_env() -> Result<Self> {
-        Self::new(
-            &env::var("ANALYTICS_SINK_URL")?,
-            env::var("ANALYTICS_MIXPANEL_PROJECT_ID")?,
-            env::var("ANALYTICS_MIXPANEL_TOKEN")?,
-            (env::var("ANALYTICS_MIXPANEL_USER")?, env::var("ANALYTICS_MIXPANEL_PASSWORD")?),
-            env::var("ANALYTICS_MIXPANEL_GROUP_KEY")?,
-        )
-    }
-
     pub fn new(
         url: &str,
         project_id: String,
@@ -50,24 +40,25 @@ impl Mixpanel {
     }
 
     pub(crate) async fn deliver(&self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
-        let mut batch = Vec::new();
+        let mut batch = Vec::with_capacity(events.len().min(MAX_IMPORT_EVENTS));
         let mut counts = DeliveryCounts::default();
         for event in events {
             if is_bot(event) {
                 counts.bot_filtered += 1;
                 continue;
             }
-            match text(event, "type") {
+            let kind = text(event, "type");
+            if batch.len() == MAX_IMPORT_EVENTS || matches!(kind, Some("identify" | "group")) {
+                counts.written += self.import(&batch).await?;
+                batch.clear();
+            }
+            match kind {
                 Some("track" | "page") => batch.push(self.track_event(event)?),
                 Some("identify") => {
-                    counts.written += self.import(&batch).await?;
-                    batch.clear();
                     counts.profile_updates += usize::from(self.identify(event).await?);
                     batch.push(self.track_event(event)?);
                 }
                 Some("group") => {
-                    counts.written += self.import(&batch).await?;
-                    batch.clear();
                     let group =
                         text(event, "groupId").context("Mixpanel group is missing groupId")?;
                     let body = json!([{
@@ -87,11 +78,9 @@ impl Mixpanel {
     }
 
     fn track_event(&self, event: &Event) -> Result<Value> {
-        let context = event.get("context").cloned().unwrap_or(Value::Null);
+        let context = event.get("context").unwrap_or(&Value::Null);
         let mut props = campaign(&context["campaign"], "");
-        if let Some(page) = context["page"].as_object() {
-            props.extend(page.clone());
-        }
+        props.extend(object(context.get("page")));
         props.extend(profile_traits(event));
         props.extend(object(event.get("properties")));
         if text(event, "type") == Some("page")
@@ -115,30 +104,24 @@ impl Mixpanel {
         for key in ["token", "$token", "$user_id", "$device_id", "ip"] {
             props.remove(key);
         }
-        if let Some(ua) = context["userAgent"].as_str() {
-            props.insert("userAgent".into(), json!(ua));
-        }
-        if let Some(ip) = context["ip"].as_str() {
-            props.insert("ip".into(), json!(ip));
+        for key in ["userAgent", "ip"] {
+            if let Some(value) = context[key].as_str() {
+                props.insert(key.into(), value.into());
+            }
         }
         let actor = text(event, "userId");
-        let device = device_id(event, &context, actor);
-        let distinct = match (actor, &device) {
-            (Some(actor), _) => {
-                props.insert("$user_id".into(), json!(actor));
-                actor.to_owned()
-            }
-            (None, Some(device)) => format!("$device:{device}"),
-            (None, None) => anyhow::bail!("Mixpanel event lacks actor and device identity"),
+        let device = device_id(event, context, actor)
+            .context("Mixpanel event lacks actor and device identity")?;
+        let distinct = if let Some(actor) = actor {
+            props.insert("$user_id".into(), actor.into());
+            actor.to_owned()
+        } else {
+            format!("$device:{device}")
         };
-        if let Some(device) = device {
-            props.insert("$device_id".into(), json!(device));
-        }
+        props.insert("$device_id".into(), device.into());
         let timestamp = |key| -> Result<i64> {
-            Ok(DateTime::parse_from_rfc3339(
-                text(event, key).context("missing Mixpanel timestamp")?,
-            )?
-            .timestamp_millis())
+            let time = text(event, key).context("missing Mixpanel timestamp")?;
+            Ok(DateTime::parse_from_rfc3339(time)?.timestamp_millis())
         };
         let name = match text(event, "type") {
             Some("page") => "$mp_web_page_view",
@@ -152,7 +135,10 @@ impl Mixpanel {
             "$insert_id".into(),
             json!(format!("{:x}", md5::compute(format!("{id}_{name}")))),
         );
-        Ok(json!({ "event": name, "properties": props }))
+        Ok(Value::Object(Event::from_iter([
+            ("event".into(), name.into()),
+            ("properties".into(), Value::Object(props)),
+        ])))
     }
 
     async fn identify(&self, event: &Event) -> DeliveryResult<bool> {
@@ -160,12 +146,8 @@ impl Mixpanel {
             return Ok(false);
         };
         let context = event.get("context").unwrap_or(&Value::Null);
-        let profile = |operation: &str, value: Value| {
-            let mut item = json!({"$token": self.token, "$distinct_id": actor});
-            item[operation] = value;
-            item
-        };
-        let mut items = vec![profile("$set", json!(profile_traits(event)))];
+        let profile = |operation: &str, value: Value| json!({"$token": self.token, "$distinct_id": actor, (operation):value});
+        let mut items = vec![profile("$set", Value::Object(profile_traits(event)))];
         let page = &context["page"];
         if let Some(referrer) = page["referrer"].as_str().filter(|s| !s.is_empty()) {
             let mut fields = campaign(&context["campaign"], "initial_");
@@ -178,23 +160,19 @@ impl Mixpanel {
             if let Some(domain) = page["referring_domain"].as_str() {
                 fields.insert("$initial_referring_domain".into(), json!(domain));
             }
-            items.push(profile("$set_once", json!(fields)));
+            items.push(profile("$set_once", Value::Object(fields)));
         }
         if let Some(group) = self.group(event) {
             items.push(profile("$union", json!({ (self.group_key.clone()): [group] })));
         }
-        self.update("engage", json!(items)).await?;
+        self.update("engage", Value::Array(items)).await?;
         Ok(true)
     }
 
     fn group<'a>(&self, event: &'a Event) -> Option<&'a str> {
-        event
-            .get("properties")
-            .and_then(Value::as_object)
-            .and_then(|props| text(props, &self.group_key))
-            .or_else(|| {
-                event.get("context").and_then(Value::as_object).and_then(|ctx| text(ctx, "groupId"))
-            })
+        let nested = |key, field: &str| text(event.get(key)?.as_object()?, field);
+        nested("properties", &self.group_key)
+            .or_else(|| nested("context", "groupId"))
             .or_else(|| text(event, "groupId"))
     }
 
@@ -202,15 +180,12 @@ impl Mixpanel {
         if batch.is_empty() {
             return Ok(0);
         }
-        let url = self.url.join("/import").context("invalid import URL")?;
-        let response = json_reply(
-            self.client
-                .post(url)
-                .query(&[("strict", "1"), ("project_id", self.project_id.as_str())])
-                .basic_auth(&self.auth.0, Some(&self.auth.1))
-                .json(batch),
-        )
-        .await?;
+        let request = self
+            .client
+            .post(self.url.join("/import").context("invalid import URL")?)
+            .query(&[("strict", "1"), ("project_id", self.project_id.as_str())])
+            .basic_auth(&self.auth.0, Some(&self.auth.1));
+        let response = json_reply(request.json(batch)).await?;
         if response["num_records_imported"].as_u64() != Some(batch.len() as u64)
             || response["failed_records"].as_array().is_some_and(|records| !records.is_empty())
         {
@@ -252,11 +227,13 @@ fn object(value: Option<&Value>) -> Event {
 }
 
 fn campaign(value: &Value, prefix: &str) -> Event {
-    object(Some(value))
+    value
+        .as_object()
         .into_iter()
+        .flatten()
         .map(|(key, value)| {
-            let key = if key == "name" { "campaign" } else { &key };
-            (format!("{prefix}utm_{key}"), value)
+            let key = if key == "name" { "campaign" } else { key };
+            (format!("{prefix}utm_{key}"), value.clone())
         })
         .collect()
 }
@@ -277,20 +254,16 @@ fn profile_traits(event: &Event) -> Event {
 }
 
 fn device_id(event: &Event, context: &Value, actor: Option<&str>) -> Option<String> {
+    let hash = |value: &str| format!("{:x}", Sha256::digest(value));
     if let Some(id) = text(event, "anonymousId")
         && !matches!(id, "undefined" | "unknown" | "00000000-0000-0000-0000-000000000000")
     {
-        return Some(if id.len() <= 250 { id.into() } else { format!("{:x}", Sha256::digest(id)) });
+        return Some(if id.len() <= 250 { id.into() } else { hash(id) });
     }
-    let ip = context["ip"].as_str().unwrap_or_default();
-    if let Some(actor) = actor {
-        return Some(format!("{:x}", Sha256::digest(actor)));
+    if let Some(id) = actor {
+        return Some(hash(id));
     }
-    if ip.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "{:x}",
-        Sha256::digest(format!("{ip}{}", context["userAgent"].as_str().unwrap_or_default()))
-    ))
+    let ip = context["ip"].as_str().filter(|s| !s.is_empty())?;
+    let ua = context["userAgent"].as_str().unwrap_or_default();
+    Some(hash(&format!("{ip}{ua}")))
 }

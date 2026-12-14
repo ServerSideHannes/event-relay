@@ -5,21 +5,21 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::FileExt,
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
     time::timeout,
 };
 
@@ -30,10 +30,8 @@ const MAX_GROUP_BYTES: usize = 8 * 1024 * 1024;
 const READ_CHUNK: usize = 256 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 const GC_EVERY: Duration = Duration::from_secs(5);
-// A frame that fails its checksum is retried this many polls before the log is declared corrupt.
-const CORRUPT_AFTER_POLLS: u32 = 500;
-
-type Job = (Vec<u8>, oneshot::Sender<Result<(), String>>);
+const IN_FLIGHT_KIB: usize = 64 * 1024;
+type Job = (Vec<u8>, oneshot::Sender<Result<(), String>>, OwnedSemaphorePermit);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Position {
@@ -46,57 +44,48 @@ fn segment_path(dir: &Path, id: u64) -> PathBuf {
 }
 
 fn segments(dir: &Path) -> Result<Vec<u64>> {
-    let mut ids: Vec<u64> = fs::read_dir(dir)?
-        .filter_map(|entry| {
-            let name = entry.ok()?.file_name().into_string().ok()?;
-            name.strip_suffix(".wal")?.parse().ok()
-        })
-        .collect();
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".wal")?.parse().ok()) {
+            ids.push(id);
+        }
+    }
     ids.sort_unstable();
     Ok(ids)
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-fn check(payload: &[u8]) -> u64 {
-    let digest = Sha256::digest(payload);
-    u64::from_le_bytes(digest[..8].try_into().unwrap())
+fn check(payload: &[u8]) -> [u8; 8] {
+    Sha256::digest(payload)[..8].try_into().unwrap()
 }
 
 fn encode(buf: &mut Vec<u8>, payload: &[u8]) {
     buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&check(payload).to_le_bytes());
+    buf.extend_from_slice(&check(payload));
     buf.extend_from_slice(payload);
 }
 
-enum Frame {
-    Complete(usize),
-    Incomplete,
-    Bad,
-}
-
-fn frame_at(bytes: &[u8]) -> Frame {
-    if bytes.len() < HEADER {
-        return Frame::Incomplete;
-    }
-    let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+fn read_frame(file: &mut impl Read, payload: &mut Vec<u8>) -> io::Result<()> {
+    let mut header = [0; HEADER];
+    file.read_exact(&mut header)?;
+    let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
     if len > MAX_FRAME {
-        return Frame::Bad;
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid frame length"));
     }
-    if bytes.len() < HEADER + len {
-        return Frame::Incomplete;
+    payload.resize(len, 0);
+    file.read_exact(payload)?;
+    if check(payload) != header[4..] {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame checksum mismatch"));
     }
-    let sum = u64::from_le_bytes(bytes[4..HEADER].try_into().unwrap());
-    if check(&bytes[HEADER..HEADER + len]) == sum {
-        Frame::Complete(HEADER + len)
-    } else {
-        Frame::Bad
-    }
+    Ok(())
 }
 
 struct Shared {
+    slots: Arc<Semaphore>,
     failed: AtomicBool,
     total_bytes: AtomicU64,
     max_bytes: u64,
@@ -114,85 +103,99 @@ impl Active {
     fn recover(dir: &Path) -> Result<Self> {
         let id = segments(dir)?.last().copied().unwrap_or(0);
         let path = segment_path(dir, id);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
-        };
-        let (mut good, mut records) = (0usize, 0u64);
-        while let Frame::Complete(size) = frame_at(&bytes[good..]) {
-            good += size;
-            records += 1;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).append(true);
+        let file = options.open(&path).with_context(|| format!("open {}", path.display()))?;
+        let mut reader = Reader::new(dir, Position { segment: id, offset: 0 });
+        reader.file = Some(BufReader::with_capacity(READ_CHUNK, file.try_clone()?));
+        while reader.peek()?.is_some() {
+            reader.consume();
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
-        if good < bytes.len() {
-            tracing::warn!(
-                segment = id,
-                discarded = bytes.len() - good,
-                "discarding a torn tail from the write-ahead log"
-            );
-            file.set_len(good as u64)?;
+        let Position { segment, offset: len } = reader.position();
+        ensure!(segment == id, "WAL rotated during recovery");
+        let size = file.metadata()?.len();
+        if len < size {
+            tracing::warn!(segment = id, discarded = size - len, "discarding torn WAL tail");
+            file.set_len(len)?;
             file.sync_all()?;
         }
         sync_dir(dir)?;
-        tracing::info!(segment = id, bytes = good, records, "write-ahead log opened");
-        Ok(Self { dir: dir.to_owned(), id, file, len: good as u64 })
+        tracing::info!(segment = id, bytes = len, "write-ahead log opened");
+        Ok(Self { dir: dir.to_owned(), id, file, len })
     }
 
-    fn append(&mut self, frames: &[u8], shared: &Shared) -> io::Result<()> {
-        if self.len > 0 && self.len + frames.len() as u64 > SEGMENT_BYTES {
-            self.file.sync_data()?;
-            let id = self.id + 1;
-            let file = OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .open(segment_path(&self.dir, id))?;
-            sync_dir(&self.dir)?;
-            (self.id, self.file, self.len) = (id, file, 0);
-        }
-        let result = self.file.write_all(frames).and_then(|()| self.file.sync_data());
-        if let Err(error) = result {
-            let _ = self.file.set_len(self.len);
-            return Err(error);
-        }
-        self.len += frames.len() as u64;
-        shared.total_bytes.fetch_add(frames.len() as u64, Ordering::Relaxed);
+    fn rotate(&mut self) -> io::Result<()> {
+        let id = self.id + 1;
+        let file =
+            OpenOptions::new().create_new(true).append(true).open(segment_path(&self.dir, id))?;
+        sync_dir(&self.dir)?;
+        (self.id, self.file, self.len) = (id, file, 0);
         Ok(())
     }
-}
 
-fn write_loop(mut active: Active, mut jobs: mpsc::UnboundedReceiver<Job>, shared: Arc<Shared>) {
-    let mut frames = Vec::new();
-    while let Some(first) = jobs.blocking_recv() {
-        let mut batch = vec![first];
-        let mut bytes = batch[0].0.len();
-        while bytes < MAX_GROUP_BYTES
-            && let Ok(job) = jobs.try_recv()
-        {
-            bytes += job.0.len();
-            batch.push(job);
+    fn append(&mut self, frames: &[u8], shared: &Shared) -> io::Result<Duration> {
+        let bytes = frames.len() as u64;
+        if self.len + bytes > SEGMENT_BYTES {
+            self.rotate()?;
         }
-        frames.clear();
-        for (payload, _) in &batch {
-            encode(&mut frames, payload);
+        self.file.write_all(frames)?;
+        let start = Instant::now();
+        self.file.sync_data()?;
+        let sync = start.elapsed();
+        self.len += bytes;
+        shared.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if self.len >= shared.max_bytes {
+            self.rotate()?;
         }
-        let result = active.append(&frames, &shared).map_err(|e| e.to_string());
-        shared.failed.store(result.is_err(), Ordering::Relaxed);
-        if let Err(error) = &result {
-            tracing::error!(%error, "write-ahead log append failed");
-        }
-        for (_, done) in batch {
-            let _ = done.send(result.clone());
+        Ok(sync)
+    }
+
+    fn write_loop(mut self, jobs: mpsc::Receiver<Job>, shared: Arc<Shared>) {
+        let mut frames = Vec::new();
+        let mut acks = Vec::new();
+        let mut deadline = Instant::now();
+        let mut remaining = 0usize;
+        for first in &jobs {
+            frames.clear();
+            let mut next = Some(first);
+            while let Some((payload, done, permit)) = next {
+                remaining = remaining.saturating_sub(permit.num_permits());
+                encode(&mut frames, &payload);
+                acks.push((done, permit));
+                if frames.len() >= MAX_GROUP_BYTES {
+                    break;
+                }
+                next = jobs.try_recv().ok();
+                if next.is_none()
+                    && remaining > 0
+                    && let Some(wait) = deadline.checked_duration_since(Instant::now())
+                {
+                    next = jobs.recv_timeout(wait).ok();
+                }
+            }
+            let result = self.append(&frames, &shared).map(|sync| {
+                deadline = Instant::now() + sync.min(Duration::from_millis(4));
+                // Sample before releasing permits, leaving slack for stragglers.
+                remaining = (IN_FLIGHT_KIB - shared.slots.available_permits()) * 7 / 8;
+            });
+            shared.failed.store(result.is_err(), Ordering::Relaxed);
+            if let Err(error) = &result {
+                tracing::error!(%error, "write-ahead log append failed");
+                if let Err(error) = self.file.set_len(self.len) {
+                    tracing::error!(%error, "cannot roll back WAL write");
+                    return;
+                }
+            }
+            let result = result.map_err(|error| error.to_string());
+            for (done, _permit) in acks.drain(..) {
+                let _ = done.send(result.clone());
+            }
         }
     }
 }
 
 pub struct Wal {
-    jobs: mpsc::UnboundedSender<Job>,
+    jobs: mpsc::Sender<Job>,
     shared: Arc<Shared>,
 }
 
@@ -201,26 +204,31 @@ impl Wal {
     /// segments are deleted straight away, so an ingest-only deployment keeps nothing.
     pub fn open(dir: &Path, max_bytes: u64, consumers: Vec<String>) -> Result<Self> {
         fs::create_dir_all(dir)?;
-        let active = Active::recover(dir)?;
-        let total: u64 = segments(dir)?
-            .into_iter()
-            .map(|id| fs::metadata(segment_path(dir, id)).map(|m| m.len()).unwrap_or(0))
-            .sum();
+        ensure!(max_bytes > 0, "write-ahead log size must be positive");
+        let mut active = Active::recover(dir)?;
+        if active.len >= max_bytes {
+            active.rotate()?;
+        }
+        let mut total = 0;
+        for id in segments(dir)? {
+            total += fs::metadata(segment_path(dir, id))?.len();
+        }
         let shared = Arc::new(Shared {
+            slots: Arc::new(Semaphore::new(IN_FLIGHT_KIB)),
             failed: AtomicBool::new(false),
             total_bytes: AtomicU64::new(total),
             max_bytes,
         });
-        let (jobs, queue) = mpsc::unbounded_channel();
+        let (jobs, queue) = mpsc::channel();
         let writer_shared = shared.clone();
         std::thread::Builder::new()
             .name("wal-writer".into())
-            .spawn(move || write_loop(active, queue, writer_shared))?;
-        tokio::spawn(collect_garbage(dir.to_owned(), consumers, shared.clone()));
+            .spawn(move || active.write_loop(queue, writer_shared))?;
+        tokio::spawn(collect_garbage(dir.to_owned(), consumers, Arc::downgrade(&shared)));
         Ok(Self { jobs, shared })
     }
 
-    pub async fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         !self.shared.failed.load(Ordering::Relaxed)
             && self.shared.total_bytes.load(Ordering::Relaxed) < self.shared.max_bytes
     }
@@ -232,24 +240,23 @@ impl Wal {
             self.shared.total_bytes.load(Ordering::Relaxed) < self.shared.max_bytes,
             "write-ahead log is full; delivery is behind"
         );
+        let kib = payload.len().div_ceil(1024).max(1) as u32;
+        let slots = self.shared.slots.clone();
+        let permit = slots.try_acquire_many_owned(kib).context("WAL queue full")?;
         let (done, result) = oneshot::channel();
-        self.jobs.send((payload, done)).map_err(|_| anyhow!("write-ahead log writer stopped"))?;
+        self.jobs.send((payload, done, permit)).map_err(|_| anyhow!("WAL writer stopped"))?;
         timeout(DEADLINE, result)
             .await
-            .map_err(|_| anyhow!("write-ahead log append timed out"))?
-            .map_err(|_| anyhow!("write-ahead log writer stopped"))?
-            .map_err(|error| anyhow!(error))
+            .context("WAL append timed out")?
+            .context("WAL writer stopped")?
+            .map_err(anyhow::Error::msg)
     }
 }
 
-#[derive(Deserialize)]
-struct Saved {
-    segment: u64,
-}
-
-async fn collect_garbage(dir: PathBuf, consumers: Vec<String>, shared: Arc<Shared>) {
+async fn collect_garbage(dir: PathBuf, consumers: Vec<String>, shared: std::sync::Weak<Shared>) {
     loop {
         tokio::time::sleep(GC_EVERY).await;
+        let Some(shared) = shared.upgrade() else { return };
         if let Err(error) = collect_once(&dir, &consumers, &shared) {
             tracing::warn!(error = format!("{error:#}"), "write-ahead log cleanup failed");
         }
@@ -257,20 +264,21 @@ async fn collect_garbage(dir: PathBuf, consumers: Vec<String>, shared: Arc<Share
 }
 
 fn collect_once(dir: &Path, consumers: &[String], shared: &Shared) -> Result<()> {
-    let mut floor = u64::MAX;
+    #[derive(Deserialize)]
+    struct Saved {
+        segment: u64,
+    }
+    let mut ids = segments(dir)?;
+    let Some(mut floor) = ids.pop() else { return Ok(()) };
     for name in consumers {
         let Ok(raw) = fs::read(dir.join(format!("{name}.cursor"))) else {
             return Ok(());
         };
         floor = floor.min(serde_json::from_slice::<Saved>(&raw)?.segment);
     }
-    let ids = segments(dir)?;
-    let Some(&newest) = ids.last() else {
-        return Ok(());
-    };
-    for id in ids.into_iter().filter(|id| *id < floor.min(newest)) {
+    for id in ids.into_iter().take_while(|id| *id < floor) {
         let path = segment_path(dir, id);
-        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let size = fs::metadata(&path)?.len();
         fs::remove_file(&path)?;
         shared.total_bytes.fetch_sub(size, Ordering::Relaxed);
         tracing::debug!(segment = id, "removed delivered write-ahead log segment");
@@ -283,15 +291,14 @@ fn collect_once(dir: &Path, consumers: &[String], shared: &Shared) -> Result<()>
 pub struct Reader {
     dir: PathBuf,
     pos: Position,
-    file: Option<File>,
-    buf: Vec<u8>,
-    start: usize,
-    bad_polls: u32,
+    file: Option<BufReader<File>>,
+    payload: Vec<u8>,
+    pending: bool,
 }
 
 impl Reader {
     pub fn new(dir: &Path, pos: Position) -> Self {
-        Self { dir: dir.to_owned(), pos, file: None, buf: Vec::new(), start: 0, bad_polls: 0 }
+        Self { dir: dir.to_owned(), pos, file: None, payload: Vec::new(), pending: false }
     }
 
     pub fn oldest(dir: &Path) -> Result<Position> {
@@ -303,91 +310,63 @@ impl Reader {
         self.pos
     }
 
-    fn reset(&mut self) {
-        self.buf.clear();
-        self.start = 0;
-    }
-
-    /// The next record, or `None` when the reader has caught up.
-    pub fn next(&mut self) -> Result<Option<Vec<u8>>> {
-        loop {
-            match frame_at(&self.buf[self.start..]) {
-                Frame::Complete(size) => {
-                    let payload = self.buf[self.start + HEADER..self.start + size].to_vec();
-                    self.start += size;
-                    self.pos.offset += size as u64;
-                    self.bad_polls = 0;
-                    if self.start > READ_CHUNK {
-                        self.buf.drain(..self.start);
-                        self.start = 0;
-                    }
-                    return Ok(Some(payload));
-                }
-                Frame::Bad => {
-                    self.reset();
-                    self.file = None;
-                    self.bad_polls += 1;
-                    ensure!(
-                        self.bad_polls < CORRUPT_AFTER_POLLS,
-                        "write-ahead log is corrupt at segment {} offset {}",
-                        self.pos.segment,
-                        self.pos.offset
-                    );
-                    return Ok(None);
-                }
-                Frame::Incomplete => {}
-            }
-            let file = match self.file.take() {
-                Some(file) => file,
-                None => match File::open(segment_path(&self.dir, self.pos.segment)) {
+    pub fn peek(&mut self) -> Result<Option<&[u8]>> {
+        while !self.pending {
+            let Position { segment, offset } = self.pos;
+            if self.file.is_none() {
+                let mut file = match File::open(segment_path(&self.dir, segment)) {
                     Ok(file) => file,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         let ids = segments(&self.dir)?;
                         ensure!(
-                            ids.first().is_none_or(|first| *first <= self.pos.segment),
-                            "write-ahead log segment {} was removed before delivery",
-                            self.pos.segment
+                            ids.is_empty() || ids.contains(&segment),
+                            "missing WAL segment {segment}"
                         );
                         return Ok(None);
                     }
-                    Err(error) => return Err(error.into()),
-                },
-            };
-            let have = (self.buf.len() - self.start) as u64;
-            let mut chunk = vec![0u8; READ_CHUNK];
-            let read = file.read_at(&mut chunk, self.pos.offset + have)?;
-            if read > 0 {
-                self.buf.extend_from_slice(&chunk[..read]);
-                self.file = Some(file);
-                continue;
+                    Err(e) => return Err(e.into()),
+                };
+                file.seek(SeekFrom::Start(offset))?;
+                self.file = Some(BufReader::with_capacity(READ_CHUNK, file));
             }
-            let len = file.metadata()?.len();
-            if self.pos.offset > len {
-                tracing::warn!(
-                    segment = self.pos.segment,
-                    wanted = self.pos.offset,
-                    len,
-                    "cursor is past the end of the log (unsynced tail lost); resuming at the end"
-                );
-                self.pos.offset = len;
-                self.reset();
-                self.file = Some(file);
-                continue;
+            let file = self.file.as_mut().unwrap();
+            match read_frame(file, &mut self.payload) {
+                Ok(()) => self.pending = true,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    let sealed = segment_path(&self.dir, segment + 1).try_exists()?;
+                    let len = file.get_ref().metadata()?.len();
+                    self.pos.offset = offset.min(len);
+                    file.seek(SeekFrom::Start(self.pos.offset))?;
+                    if !sealed {
+                        return Ok(None);
+                    }
+                    if len == self.pos.offset {
+                        self.pos = Position { segment: segment + 1, offset: 0 };
+                        self.file = None;
+                        continue;
+                    }
+                    // Rotation can race the EOF read. Re-read the sealed tail before moving on.
+                    read_frame(file, &mut self.payload)
+                        .with_context(|| format!("incomplete sealed WAL at {segment}:{offset}"))?;
+                    self.pending = true;
+                }
+                Err(e) => return Err(e).with_context(|| format!("read WAL at {segment}:{offset}")),
             }
-            if have > 0 && len < self.pos.offset + have {
-                self.reset();
-                self.file = Some(file);
-                continue;
-            }
-            let next = segment_path(&self.dir, self.pos.segment + 1);
-            if have == 0 && next.exists() {
-                self.pos = Position { segment: self.pos.segment + 1, offset: 0 };
-                self.reset();
-                continue;
-            }
-            self.file = Some(file);
-            return Ok(None);
         }
+        Ok(Some(&self.payload))
+    }
+
+    pub fn consume(&mut self) {
+        debug_assert!(self.pending);
+        self.pos.offset += (HEADER + self.payload.len()) as u64;
+        self.pending = false;
+    }
+
+    #[cfg(test)]
+    pub fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(payload) = self.peek()?.map(<[u8]>::to_vec) else { return Ok(None) };
+        self.consume();
+        Ok(Some(payload))
     }
 }
 
@@ -408,6 +387,34 @@ mod tests {
             out.push(payload);
         }
         out
+    }
+
+    #[test]
+    fn failed_rollback_stops_the_writer_without_acknowledging() {
+        let dir = scratch("rollback");
+        let mut active = Active::recover(&dir).unwrap();
+        active.file = File::open(segment_path(&dir, 0)).unwrap();
+        let shared = Arc::new(Shared {
+            slots: Arc::new(Semaphore::new(IN_FLIGHT_KIB)),
+            failed: AtomicBool::new(false),
+            total_bytes: AtomicU64::new(0),
+            max_bytes: u64::MAX,
+        });
+        let (tx, rx) = mpsc::channel();
+        let acks = [1, 2, 3].map(|size| {
+            let (done, ack) = oneshot::channel();
+            let permit = shared.slots.clone().try_acquire_many_owned(size).unwrap();
+            tx.send((vec![42; size as usize * 1024], done, permit)).unwrap();
+            ack
+        });
+        drop(tx);
+        active.write_loop(rx, shared.clone());
+        for ack in acks {
+            assert!(ack.blocking_recv().is_err());
+        }
+        assert_eq!(shared.slots.available_permits(), IN_FLIGHT_KIB);
+        assert!(shared.failed.load(Ordering::Relaxed));
+        assert_eq!(shared.total_bytes.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -459,6 +466,29 @@ mod tests {
         assert_eq!(reader.next().unwrap().unwrap(), b"three");
     }
 
+    #[test]
+    fn recovery_never_discards_records_after_a_checksum_failure() {
+        let dir = scratch("corrupt");
+        let path = segment_path(&dir, 0);
+        let mut bytes = Vec::new();
+        encode(&mut bytes, b"one");
+        encode(&mut bytes, b"two");
+        bytes[HEADER] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(Active::recover(&dir).is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_partial_frame_in_a_closed_segment_is_not_an_idle_log() {
+        let dir = scratch("sealed");
+        fs::write(segment_path(&dir, 0), [1]).unwrap();
+        fs::write(segment_path(&dir, 1), []).unwrap();
+        let mut reader = Reader::new(&dir, Position::default());
+        assert!(reader.peek().is_err());
+        assert_eq!(reader.position(), Position::default());
+    }
+
     #[tokio::test]
     async fn segments_roll_and_are_deleted_only_after_every_consumer_passed_them() {
         let dir = scratch("gc");
@@ -486,10 +516,12 @@ mod tests {
     async fn a_full_log_rejects_new_records_and_reports_not_ready() {
         let dir = scratch("full");
         let wal = Wal::open(&dir, 100, vec![]).unwrap();
-        assert!(wal.ready().await);
+        assert!(wal.ready());
         wal.publish(vec![1; 200]).await.unwrap();
-        assert!(!wal.ready().await);
+        assert!(!wal.ready());
         assert!(wal.publish(vec![2]).await.is_err());
+        collect_once(&dir, &[], &wal.shared).unwrap();
+        assert!(wal.ready(), "even a sub-segment limit must be reclaimable");
     }
 
     #[tokio::test]
