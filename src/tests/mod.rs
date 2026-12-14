@@ -60,11 +60,7 @@ async fn ingest_contract() -> Result<()> {
         vec!["https://example.test".parse()?],
         vec![],
     );
-    tokio::spawn(async move {
-        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .await
-            .unwrap();
-    });
+    tokio::spawn(crate::ingest::listen(listener, app));
     let client = reqwest::Client::builder().timeout(Duration::from_secs(12)).build()?;
     let ready = || client.get(format!("{endpoint}/ready"));
     let send = |kind: &str, key: &str, body: Value| {
@@ -117,6 +113,14 @@ async fn ingest_contract() -> Result<()> {
         StatusCode::PAYLOAD_TOO_LARGE
     );
 
+    let expanded = json!({"context":{"blob":"x".repeat(MAX_BODY_BYTES / 2)},
+        "batch":[{"type":"page"},{"type":"page"},{"type":"invalid"}]});
+    assert_eq!(status(batch(expanded)).await?, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        status(batch(json!({"batch":[{"type":"page","sentAt":"bad"}]}))).await?,
+        StatusCode::BAD_REQUEST
+    );
+
     let response: Value = batch(json!({
         "context": {"library":{"name":"analytics-python"}, "locale":"en"},
         "sentAt":"2000-01-01T10:00:00.000000Z",
@@ -138,7 +142,7 @@ async fn ingest_contract() -> Result<()> {
         (
             "page",
             "test-website:test-secret",
-            json!({"messageId":"marketing","properties":{"experiment_demo":"a"}}),
+            json!({"messageId":"marketing","writeKey":"test-website:***","properties":{"experiment_demo":"a"}}),
         ),
         (
             "identify",
@@ -179,8 +183,13 @@ async fn ingest_contract() -> Result<()> {
     let event = &before[0]["events"][0];
     let stamp = |name: &str| DateTime::parse_from_rfc3339(event[name].as_str().unwrap()).unwrap();
     assert_eq!(stamp("receivedAt") - stamp("timestamp"), TimeDelta::seconds(2));
-    assert_eq!(before[0]["events"][1]["userId"], "token");
+    let second = &before[0]["events"][1];
+    assert_eq!(second["userId"], "token");
+    assert_eq!(second["timestamp"], second["receivedAt"]);
+    assert_eq!(second["receivedAt"], event["receivedAt"]);
+    assert_eq!(second["requestIp"], "127.0.0.1");
     assert_eq!(before[1]["source"], "website");
+    assert_eq!(before[1]["events"][0]["writeKey"], "test-website:***");
     assert_eq!(before[1]["events"][0]["properties"]["experiment_demo"], "a");
     assert_eq!(before[2]["events"][0]["traits"]["plan"], "trial");
     assert_eq!(before[3]["events"][0]["groupId"], "org");
@@ -197,8 +206,24 @@ async fn ingest_contract() -> Result<()> {
     assert_eq!(all[..5], before);
     assert_eq!(all[5]["events"][0]["messageId"], "after");
 
+    let mut burst = tokio::task::JoinSet::new();
+    for i in 0..64 {
+        let request =
+            send("track", "test-browser", json!({"event":"burst","messageId":i.to_string()}));
+        burst.spawn(status(request.header("connection", "close")));
+    }
+    while let Some(result) = burst.join_next().await {
+        assert_eq!(result??, StatusCode::OK);
+    }
     drop(Wal::open(&dir, u64::MAX, vec![])?);
-    assert_eq!(replay(&dir, 6).await?, all, "records survive a restart");
+    let records = replay(&dir, 70).await?;
+    assert_eq!(records[..6], all, "records survive a restart");
+    let mut ids = records[6..]
+        .iter()
+        .map(|r| r["events"][0]["messageId"].as_str().unwrap().parse::<u32>())
+        .collect::<Result<Vec<_>, _>>()?;
+    ids.sort_unstable();
+    assert_eq!(ids, (0..64).collect::<Vec<_>>());
     Ok(())
 }
 
