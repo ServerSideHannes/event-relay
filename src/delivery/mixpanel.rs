@@ -4,7 +4,9 @@ use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{DeliveryCounts, DeliveryResult, Event, Failure, accepted, endpoint, http, text};
+use super::{
+    DeliveryCounts, DeliveryResult, Event, Failure, accepted, endpoint, http, text, usable,
+};
 
 pub(super) const MAX_IMPORT_EVENTS: usize = 2000;
 
@@ -53,14 +55,15 @@ impl Mixpanel {
                 batch.clear();
             }
             match kind {
-                Some("track" | "page") => batch.push(self.track_event(event)?),
+                Some("track" | "page") => batch.extend(usable(event, self.track_event(event))),
                 Some("identify") => {
+                    let Some(tracked) = usable(event, self.track_event(event)) else { continue };
                     counts.profile_updates += usize::from(self.identify(event).await?);
-                    batch.push(self.track_event(event)?);
+                    batch.push(tracked);
                 }
                 Some("group") => {
-                    let group =
-                        text(event, "groupId").context("Mixpanel group is missing groupId")?;
+                    let group = text(event, "groupId").context("Mixpanel group is missing groupId");
+                    let Some(group) = usable(event, group) else { continue };
                     let body = json!([{
                         "$token": self.token,
                         "$group_key": self.group_key,
@@ -70,7 +73,9 @@ impl Mixpanel {
                     self.update("groups", body).await?;
                     counts.profile_updates += 1;
                 }
-                _ => return Err(anyhow::anyhow!("unsupported Mixpanel event type").into()),
+                _ => {
+                    usable::<()>(event, Err(anyhow::anyhow!("unsupported Mixpanel event type")));
+                }
             }
         }
         counts.written += self.import(&batch).await?;

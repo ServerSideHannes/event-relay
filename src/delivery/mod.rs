@@ -63,6 +63,19 @@ impl From<anyhow::Error> for Failure {
 
 pub type DeliveryResult<T> = std::result::Result<T, Failure>;
 
+/// Malformed client input is logged and dropped: one bad event must not stall the whole log.
+pub(super) fn usable<T>(event: &Event, result: Result<T>) -> Option<T> {
+    result
+        .inspect_err(|error| {
+            tracing::warn!(
+                message_id = text(event, "messageId"),
+                error = %error,
+                "dropping malformed event"
+            );
+        })
+        .ok()
+}
+
 pub fn http() -> Result<Client> {
     Ok(Client::builder()
         .connect_timeout(Duration::from_secs(3))

@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{
     DeliveryCounts, DeliveryResult, Event, Failure, accepted, clickhouse_exception_code, endpoint,
-    http, text,
+    http, text, usable,
 };
 use crate::take_object;
 
@@ -67,7 +67,7 @@ impl ClickHouse {
     }
 
     pub async fn deliver(&mut self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
-        let mut rows = events.iter().filter_map(usable);
+        let mut rows = events.iter().filter_map(|event| usable(event, row(event)));
         let mut prepared = Vec::new();
         if !self.string_column_prefixes.is_empty() {
             prepared = rows.by_ref().collect();
@@ -261,18 +261,6 @@ async fn command(request: RequestBuilder) -> DeliveryResult<()> {
     Ok(())
 }
 
-fn usable(event: &Event) -> Option<Event> {
-    row(event)
-        .inspect_err(|error| {
-            tracing::warn!(
-                message_id = text(event, "messageId"),
-                error = %error,
-                "dropping malformed event"
-            );
-        })
-        .ok()
-}
-
 fn row(event: &Event) -> Result<Event> {
     let kind = text(event, "type").context("missing warehouse event type")?;
     ensure!(
@@ -367,8 +355,8 @@ mod tests {
             "type": "track", "event": "ok", "messageId": "b", "timestamp": "2026-12-20T23:32:06Z"
         }));
         assert!(row(&colliding).is_err());
-        assert!(usable(&colliding).is_none());
-        assert_eq!(usable(&fine).unwrap()["event"], "ok");
+        assert!(usable(&colliding, row(&colliding)).is_none());
+        assert_eq!(usable(&fine, row(&fine)).unwrap()["event"], "ok");
     }
 
     #[tokio::test]
