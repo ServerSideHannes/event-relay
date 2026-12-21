@@ -354,6 +354,40 @@ async fn mixpanel_checkpoints_tracks_before_a_rejected_profile() -> Result<()> {
 }
 
 #[tokio::test]
+async fn mixpanel_drops_malformed_events_and_delivers_the_rest() -> Result<()> {
+    let (state, url, server) = serve_mock(String::new(), 2).await?;
+    let dir = crate::wal::scratch("malformed");
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?;
+    let track = |id: &str| json!({"type":"track","event":id,"messageId":id,"userId":"u"});
+    append(&log, "website", vec![track("first")]).await?;
+    append(&log, "website", vec![json!({"type":"group","messageId":"g","context":{}})]).await?;
+    append(
+        &log,
+        "website",
+        vec![
+            json!({"type":"identify","messageId":"i","timestamp":"not a time","userId":"u"}),
+            json!({"type":"alias","messageId":"a","userId":"u"}),
+            json!({"type":"track","messageId":"nameless","userId":"u"}),
+            track("second"),
+        ],
+    )
+    .await?;
+    let worker = prepare(&dir, "mixpanel", Sink::Mixpanel(mixpanel_sink(&url, "local-drop")?));
+    wait(&dir, "mixpanel", 3).await?;
+    worker.abort();
+    server.abort();
+    let requests = state.requests.lock().unwrap();
+    let events: Vec<_> = requests
+        .iter()
+        .filter(|(route, _)| route == "import")
+        .flat_map(|(_, body)| body.as_array().unwrap().iter().map(|e| e["event"].clone()))
+        .collect();
+    assert_eq!(events, ["first", "second"]);
+    assert!(requests.iter().all(|(route, _)| route == "import"), "no profile updates sent");
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires an isolated ClickHouse"]
 async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
     let ch = env::var("TEST_CLICKHOUSE_URL")?;
