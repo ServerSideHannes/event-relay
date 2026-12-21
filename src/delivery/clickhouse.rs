@@ -67,19 +67,23 @@ impl ClickHouse {
     }
 
     pub async fn deliver(&mut self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
-        let mut rows = events.iter().map(row);
+        let mut rows = events.iter().filter_map(usable);
         let mut prepared = Vec::new();
         if !self.string_column_prefixes.is_empty() {
-            prepared = rows.by_ref().collect::<Result<_>>()?;
+            prepared = rows.by_ref().collect();
         }
         self.prepare_columns(&prepared).await?;
         let mut body = Vec::new();
         let mut unmapped_fields = 0;
-        for row in prepared.into_iter().map(Ok).chain(rows) {
-            let mut row = row?;
+        let mut written = 0;
+        for mut row in prepared.into_iter().chain(rows) {
+            written += 1;
             unmapped_fields += preserve_unmapped(&mut row, &self.columns)?;
             serde_json::to_writer(&mut body, &row).context("could not encode warehouse row")?;
             body.push(b'\n');
+        }
+        if written == 0 {
+            return Ok(DeliveryCounts::default());
         }
         let sql = format!("INSERT INTO `{}`.`{}` FORMAT JSONEachRow", self.database, self.table);
         command(
@@ -93,7 +97,7 @@ impl ClickHouse {
                 .body(body),
         )
         .await?;
-        Ok(DeliveryCounts { written: events.len(), unmapped_fields, ..DeliveryCounts::default() })
+        Ok(DeliveryCounts { written, unmapped_fields, ..DeliveryCounts::default() })
     }
 
     fn request(&self) -> RequestBuilder {
@@ -257,6 +261,18 @@ async fn command(request: RequestBuilder) -> DeliveryResult<()> {
     Ok(())
 }
 
+fn usable(event: &Event) -> Option<Event> {
+    row(event)
+        .inspect_err(|error| {
+            tracing::warn!(
+                message_id = text(event, "messageId"),
+                error = %error,
+                "dropping malformed event"
+            );
+        })
+        .ok()
+}
+
 fn row(event: &Event) -> Result<Event> {
     let kind = text(event, "type").context("missing warehouse event type")?;
     ensure!(
@@ -329,4 +345,77 @@ fn snake(key: &str) -> String {
         letter = ch.is_ascii_alphabetic();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn event(value: Value) -> Event {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_colliding_event_is_dropped_instead_of_stopping_delivery() {
+        let colliding = event(json!({
+            "eventType": "page", "event": {"type": "page"}, "type": "identify",
+            "messageId": "a", "timestamp": "2026-12-20T23:32:06Z", "context": {}
+        }));
+        let fine = event(json!({
+            "type": "track", "event": "ok", "messageId": "b", "timestamp": "2026-12-20T23:32:06Z"
+        }));
+        assert!(row(&colliding).is_err());
+        assert!(usable(&colliding).is_none());
+        assert_eq!(usable(&fine).unwrap()["event"], "ok");
+    }
+
+    #[tokio::test]
+    async fn valid_events_in_the_same_batch_are_still_inserted() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{Router, extract::RawQuery, routing::post};
+
+        let inserted = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = inserted.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |RawQuery(query): RawQuery, body: Bytes| async move {
+                if query.unwrap_or_default().contains("INSERT") {
+                    sink.lock().unwrap().extend_from_slice(&body);
+                    String::new()
+                } else {
+                    ["message_id", "timestamp", "type", "event", "_unmapped_data"]
+                        .map(|name| format!("[\"{name}\",\"String\"]\n"))
+                        .concat()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let at = "2026-12-20T23:32:06Z";
+        let track = |id: &str| {
+            event(json!({"type": "track", "event": "ok", "messageId": id, "timestamp": at}))
+        };
+        let colliding = event(json!({
+            "eventType": "page", "event": {"type": "page"}, "type": "identify",
+            "messageId": "bad", "timestamp": at
+        }));
+        let mut sink = ClickHouse::new(&url, "db".into(), "events".into(), None).unwrap();
+        let counts = sink.deliver(&[track("a"), colliding.clone(), track("b")]).await.unwrap();
+        assert_eq!(counts.written, 2);
+        let body = String::from_utf8(inserted.lock().unwrap().clone()).unwrap();
+        let ids: Vec<_> = body
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["message_id"].clone())
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
+
+        inserted.lock().unwrap().clear();
+        assert_eq!(sink.deliver(&[colliding]).await.unwrap().written, 0);
+        assert!(inserted.lock().unwrap().is_empty(), "nothing to insert");
+    }
 }
