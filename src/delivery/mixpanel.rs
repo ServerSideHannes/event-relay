@@ -1,14 +1,15 @@
 use anyhow::{Context, Result, ensure};
 use chrono::DateTime;
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    DeliveryCounts, DeliveryResult, Event, Failure, accepted, endpoint, http, text, usable,
+    DeliveryCounts, DeliveryResult, Event, Failure, accepted, endpoint, http, sent, text, usable,
 };
 
 pub(super) const MAX_IMPORT_EVENTS: usize = 2000;
+const MAX_STRING_CHARS: usize = 255;
 
 pub struct Mixpanel {
     url: Url,
@@ -114,6 +115,7 @@ impl Mixpanel {
                 props.insert(key.into(), value.into());
             }
         }
+        props.values_mut().for_each(shorten);
         let actor = text(event, "userId");
         let device = device_id(event, context, actor)
             .context("Mixpanel event lacks actor and device identity")?;
@@ -190,13 +192,34 @@ impl Mixpanel {
             .post(self.url.join("/import").context("invalid import URL")?)
             .query(&[("strict", "1"), ("project_id", self.project_id.as_str())])
             .basic_auth(&self.auth.0, Some(&self.auth.1));
-        let response = json_reply(request.json(batch)).await?;
-        if response["num_records_imported"].as_u64() != Some(batch.len() as u64)
-            || response["failed_records"].as_array().is_some_and(|records| !records.is_empty())
-        {
-            return Err(anyhow::anyhow!("Mixpanel did not confirm every imported event").into());
+        let response = sent(request.json(batch)).await?;
+        let status = response.status();
+        let refused = || Failure::Stop(anyhow::anyhow!("sink returned HTTP {status}"));
+        if !status.is_success() && status != StatusCode::BAD_REQUEST {
+            return Err(refused());
         }
-        Ok(batch.len())
+        let Ok(reply) = response.json::<Value>().await else {
+            return Err(match status.is_success() {
+                true => Failure::Retry("unreadable Mixpanel response", None),
+                false => refused(),
+            });
+        };
+        let failed = reply["failed_records"].as_array().map_or(&[][..], Vec::as_slice);
+        // With strict=1 a 400 means Mixpanel imported the valid events and listed the others,
+        // which no retry fixes: stopping on them would stall the log on one bad event.
+        let imported = batch.len().saturating_sub(failed.len());
+        if status.is_success() != failed.is_empty()
+            || reply["num_records_imported"].as_u64() != Some(imported as u64)
+        {
+            return Err(anyhow::anyhow!(
+                "Mixpanel did not confirm every imported event (HTTP {status})"
+            )
+            .into());
+        }
+        for record in failed {
+            tracing::warn!(%record, "dropping event rejected by Mixpanel");
+        }
+        Ok(imported)
     }
 
     async fn update(&self, route: &str, batch: Value) -> DeliveryResult<()> {
@@ -225,6 +248,21 @@ async fn json_reply(request: reqwest::RequestBuilder) -> DeliveryResult<Value> {
         .json()
         .await
         .map_err(|_| Failure::Retry("unreadable Mixpanel response", None))
+}
+
+/// Mixpanel cuts strings to 255 characters itself, but only after it has rejected an event over
+/// 1 MB, so one oversized property would otherwise cost the whole event.
+fn shorten(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let Some((end, _)) = text.char_indices().nth(MAX_STRING_CHARS) {
+                text.truncate(end);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(shorten),
+        Value::Object(fields) => fields.values_mut().for_each(shorten),
+        _ => {}
+    }
 }
 
 fn object(value: Option<&Value>) -> Event {

@@ -98,15 +98,13 @@ pub fn endpoint(value: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Response> {
+/// The sink's answer, whatever its status, unless the status says to retry.
+pub async fn sent(request: reqwest::RequestBuilder) -> DeliveryResult<Response> {
     let response = request.send().await.map_err(|error| {
         tracing::warn!(error = %error.without_url(), "sink request failed");
         Failure::Retry("HTTP connection or timeout", None)
     })?;
     let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
     let clickhouse_code = clickhouse_exception_code(&response);
     if status.is_server_error()
         || matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT)
@@ -124,8 +122,17 @@ pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Respon
         };
         return Err(Failure::Retry(reason, retry_after));
     }
+    Ok(response)
+}
+
+pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Response> {
+    let response = sent(request).await?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
     let error = anyhow::anyhow!("sink returned HTTP {status}");
-    Err(Failure::Stop(match clickhouse_code {
+    Err(Failure::Stop(match clickhouse_exception_code(&response) {
         Some(code) => error.context(format!("ClickHouse exception code {code}")),
         None => error,
     }))
