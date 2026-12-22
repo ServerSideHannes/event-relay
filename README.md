@@ -61,7 +61,7 @@ To publish a chart release, bump its `version` in `charts/event-relay/Chart.yaml
 
 ## Deliver
 
-Run the worker next to ingest, mounting the same `ANALYTICS_WAL_DIR`, with one of these commands. Set `ANALYTICS_WAL_DIR`, `ANALYTICS_DELIVERY_SOURCES` (space-separated source IDs), and `ANALYTICS_SINK_URL`. Each worker keeps `<sink>.cursor` in that directory (the sink name is the cursor name that `ANALYTICS_WAL_CONSUMERS` refers to) and refuses to start if another process holds it. A fresh cursor starts at the oldest retained event; delete the cursor files to replay what the log still holds.
+Run the worker next to ingest, mounting the same `ANALYTICS_WAL_DIR`, with one of these commands. Set `ANALYTICS_WAL_DIR`, `ANALYTICS_DELIVERY_SOURCES` (space-separated source IDs), and `ANALYTICS_SINK_URL`. Each worker keeps `<sink>.cursor` in that directory (the sink name is the cursor name that `ANALYTICS_WAL_CONSUMERS` refers to) and refuses to start if another process holds it. A fresh cursor starts at the oldest retained event; delete the cursor files to replay what the log still holds. A cursor whose segment was deleted while its worker was not listed in `ANALYTICS_WAL_CONSUMERS` also resumes at the oldest retained event.
 
 - `deliver clickhouse`: inserts a flattened row. See the [schema fixture](src/tests/delivery.rs) for examples of the generated columns.
 - `deliver mixpanel`: sends events to the configured Mixpanel region and writes profile updates.
