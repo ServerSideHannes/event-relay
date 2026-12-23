@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, ensure};
 use chrono::DateTime;
 use reqwest::{Client, StatusCode, Url};
@@ -5,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    DeliveryCounts, DeliveryResult, Event, Failure, accepted, endpoint, http, sent, text, usable,
+    DeliveryCounts, DeliveryResult, Event, Failure, accepted, endpoint, http, refused, sent, text,
 };
 
 pub(super) const MAX_IMPORT_EVENTS: usize = 2000;
@@ -45,41 +47,44 @@ impl Mixpanel {
     pub(crate) async fn deliver(&self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
         let mut batch = Vec::with_capacity(events.len().min(MAX_IMPORT_EVENTS));
         let mut counts = DeliveryCounts::default();
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
             if is_bot(event) {
                 counts.bot_filtered += 1;
                 continue;
             }
             let kind = text(event, "type");
             if batch.len() == MAX_IMPORT_EVENTS || matches!(kind, Some("identify" | "group")) {
-                counts.written += self.import(&batch).await?;
-                batch.clear();
+                self.import(&mut batch, &mut counts).await?;
             }
             match kind {
-                Some("track" | "page") => batch.extend(usable(event, self.track_event(event))),
+                Some("track" | "page") => {
+                    let tracked = counts.usable(index, self.track_event(event));
+                    batch.extend(tracked.map(|tracked| (index, tracked)));
+                }
                 Some("identify") => {
-                    let Some(tracked) = usable(event, self.track_event(event)) else { continue };
-                    counts.profile_updates += usize::from(self.identify(event).await?);
-                    batch.push(tracked);
+                    let Some(tracked) = counts.usable(index, self.track_event(event)) else {
+                        continue;
+                    };
+                    let updated = self.identify(event).await;
+                    counts.profile_updates += usize::from(taken(updated, index, &mut counts)?);
+                    batch.push((index, tracked));
                 }
                 Some("group") => {
                     let group = text(event, "groupId").context("Mixpanel group is missing groupId");
-                    let Some(group) = usable(event, group) else { continue };
+                    let Some(group) = counts.usable(index, group) else { continue };
                     let body = json!([{
                         "$token": self.token,
                         "$group_key": self.group_key,
                         "$group_id": group,
                         "$set": profile_traits(event),
                     }]);
-                    self.update("groups", body).await?;
-                    counts.profile_updates += 1;
+                    let updated = self.update("groups", body).await.map(|()| true);
+                    counts.profile_updates += usize::from(taken(updated, index, &mut counts)?);
                 }
-                _ => {
-                    usable::<()>(event, Err(anyhow::anyhow!("unsupported Mixpanel event type")));
-                }
+                _ => counts.reject(index, &anyhow::anyhow!("unsupported Mixpanel event type")),
             }
         }
-        counts.written += self.import(&batch).await?;
+        self.import(&mut batch, &mut counts).await?;
         Ok(counts)
     }
 
@@ -183,43 +188,77 @@ impl Mixpanel {
             .or_else(|| text(event, "groupId"))
     }
 
-    async fn import(&self, batch: &[Value]) -> DeliveryResult<usize> {
-        if batch.is_empty() {
-            return Ok(0);
+    /// Empties `batch`. If Mixpanel refuses it without naming the bad events, halves it to find them.
+    async fn import(
+        &self,
+        batch: &mut Vec<(usize, Value)>,
+        counts: &mut DeliveryCounts,
+    ) -> DeliveryResult<()> {
+        let mut pending = vec![&batch[..]];
+        while let Some(part) = pending.pop() {
+            if part.is_empty() {
+                continue;
+            }
+            match self.import_once(part).await {
+                Ok(failed) => {
+                    counts.written += part.len() - failed.len();
+                    for (position, record) in failed {
+                        let reason = anyhow::anyhow!("Mixpanel rejected the event: {record}");
+                        counts.reject(part[position].0, &reason);
+                    }
+                }
+                Err(Failure::Reject(_)) if part.len() > 1 => {
+                    let (left, right) = part.split_at(part.len() / 2);
+                    pending.extend([right, left]);
+                }
+                Err(Failure::Reject(error)) => counts.reject(part[0].0, &error),
+                Err(error) => return Err(error),
+            }
         }
+        batch.clear();
+        Ok(())
+    }
+
+    /// Returns the events Mixpanel rejected, by position, once it confirms all the others.
+    async fn import_once(
+        &self,
+        batch: &[(usize, Value)],
+    ) -> DeliveryResult<BTreeMap<usize, Value>> {
         let request = self
             .client
             .post(self.url.join("/import").context("invalid import URL")?)
             .query(&[("strict", "1"), ("project_id", self.project_id.as_str())])
             .basic_auth(&self.auth.0, Some(&self.auth.1));
-        let response = sent(request.json(batch)).await?;
+        let events: Vec<_> = batch.iter().map(|(_, event)| event).collect();
+        let response = sent(request.json(&events)).await?;
         let status = response.status();
-        let refused = || Failure::Stop(anyhow::anyhow!("sink returned HTTP {status}"));
         if !status.is_success() && status != StatusCode::BAD_REQUEST {
-            return Err(refused());
+            return Err(refused(status));
         }
         let Ok(reply) = response.json::<Value>().await else {
             return Err(match status.is_success() {
                 true => Failure::Retry("unreadable Mixpanel response", None),
-                false => refused(),
+                false => refused(status),
             });
         };
-        let failed = reply["failed_records"].as_array().map_or(&[][..], Vec::as_slice);
-        // With strict=1 a 400 means Mixpanel imported the valid events and listed the others,
-        // which no retry fixes: stopping on them would stall the log on one bad event.
-        let imported = batch.len().saturating_sub(failed.len());
-        if status.is_success() != failed.is_empty()
-            || reply["num_records_imported"].as_u64() != Some(imported as u64)
-        {
-            return Err(anyhow::anyhow!(
+        let failed: BTreeMap<usize, Value> = reply["failed_records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|record| Some((record["index"].as_u64()? as usize, record.clone())))
+            .filter(|(index, _)| *index < batch.len())
+            .collect();
+        // With strict=1 a 400 means Mixpanel imported the valid events and listed the others.
+        let confirmed = status.is_success() == failed.is_empty()
+            && reply["num_records_imported"].as_u64() == Some((batch.len() - failed.len()) as u64);
+        match confirmed {
+            true => Ok(failed),
+            false if status.is_success() => Err(anyhow::anyhow!(
                 "Mixpanel did not confirm every imported event (HTTP {status})"
             )
-            .into());
+            .into()),
+            false => Err(refused(status)),
         }
-        for record in failed {
-            tracing::warn!(%record, "dropping event rejected by Mixpanel");
-        }
-        Ok(imported)
     }
 
     async fn update(&self, route: &str, batch: Value) -> DeliveryResult<()> {
@@ -228,9 +267,24 @@ impl Mixpanel {
             json_reply(self.client.post(url).query(&[("verbose", "1"), ("ip", "0")]).json(&batch))
                 .await?;
         if response["status"].as_i64() != Some(1) {
-            return Err(anyhow::anyhow!("Mixpanel rejected a profile update").into());
+            return Err(Failure::Reject(anyhow::anyhow!("Mixpanel rejected the profile update")));
         }
         Ok(())
+    }
+}
+
+/// Whether a profile update went through; one that Mixpanel refuses is set aside.
+fn taken(
+    updated: DeliveryResult<bool>,
+    index: usize,
+    counts: &mut DeliveryCounts,
+) -> DeliveryResult<bool> {
+    match updated {
+        Err(Failure::Reject(error)) => {
+            counts.reject(index, &error);
+            Ok(false)
+        }
+        updated => updated,
     }
 }
 

@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     time::{Duration, Instant},
 };
 
@@ -10,7 +11,7 @@ use serde_json::Value;
 
 use super::{
     DeliveryCounts, DeliveryResult, Event, Failure, accepted, clickhouse_exception_code, endpoint,
-    http, text, usable,
+    http, text,
 };
 use crate::take_object;
 
@@ -27,8 +28,46 @@ pub struct ClickHouse {
 
 const MAX_MANAGED_COLUMNS: usize = 64;
 const SCHEMA_REFRESH: Duration = Duration::from_secs(30);
+/// Exceptions about the inserted values, as opposed to the query, the table or the server.
+pub(super) const DATA_ERRORS: [u32; 21] = [
+    6,   // CANNOT_PARSE_TEXT
+    25,  // CANNOT_PARSE_ESCAPE_SEQUENCE
+    26,  // CANNOT_PARSE_QUOTED_STRING
+    27,  // CANNOT_PARSE_INPUT_ASSERTION_FAILED
+    38,  // CANNOT_PARSE_DATE
+    41,  // CANNOT_PARSE_DATETIME
+    53,  // TYPE_MISMATCH
+    69,  // ARGUMENT_OUT_OF_BOUND
+    70,  // CANNOT_CONVERT_TYPE
+    72,  // CANNOT_PARSE_NUMBER
+    117, // INCORRECT_DATA
+    130, // CANNOT_READ_ARRAY_FROM_TEXT
+    131, // TOO_LARGE_STRING_SIZE
+    321, // VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE
+    349, // CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN
+    376, // CANNOT_PARSE_UUID
+    467, // CANNOT_PARSE_BOOL
+    469, // VIOLATED_CONSTRAINT
+    565, // TOO_MANY_PARTITIONS, which a smaller batch avoids
+    675, // CANNOT_PARSE_IPV4
+    676, // CANNOT_PARSE_IPV6
+];
 const UNMAPPED: &str = "_unmapped_data";
 const UNMAPPED_COUNT: &str = "unmapped_column_count";
+
+struct Batch {
+    counts: DeliveryCounts,
+    body: Bytes,
+    /// The event each line came from and where the line ends in `body`.
+    rows: Vec<(usize, usize)>,
+}
+
+impl Batch {
+    fn body(&self, part: &Range<usize>) -> Bytes {
+        let end = |row: usize| row.checked_sub(1).map_or(0, |row| self.rows[row].1);
+        self.body.slice(end(part.start)..end(part.end))
+    }
+}
 
 impl ClickHouse {
     pub fn new(
@@ -66,25 +105,65 @@ impl ClickHouse {
         Ok(self)
     }
 
+    /// If ClickHouse refuses the values in a batch, halves it to find the bad rows. Rows that were
+    /// inserted along the way are sent again if a later part fails, as after any lost response.
+    #[allow(clippy::single_range_in_vec_init)]
     pub async fn deliver(&mut self, events: &[Event]) -> DeliveryResult<DeliveryCounts> {
-        let mut rows = events.iter().filter_map(|event| usable(event, row(event)));
-        let mut prepared = Vec::new();
-        if !self.string_column_prefixes.is_empty() {
-            prepared = rows.by_ref().collect();
+        let mut batch = self.encode(events).await?;
+        let mut refreshed = false;
+        let mut pending = vec![0..batch.rows.len()];
+        while let Some(part) = pending.pop() {
+            if part.is_empty() {
+                continue;
+            }
+            match self.insert(batch.body(&part)).await {
+                Ok(()) => batch.counts.written += part.len(),
+                Err(Failure::Reject(_)) if !refreshed => {
+                    // A column that changed since the last schema read looks like bad values.
+                    refreshed = true;
+                    self.checked_at = None;
+                    batch = self.encode(events).await?;
+                    pending = vec![0..batch.rows.len()];
+                }
+                Err(Failure::Reject(_)) if part.len() > 1 => {
+                    let middle = part.start + part.len() / 2;
+                    pending.extend([middle..part.end, part.start..middle]);
+                }
+                Err(Failure::Reject(error)) => {
+                    batch.counts.reject(batch.rows[part.start].0, &error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(batch.counts)
+    }
+
+    async fn encode(&mut self, events: &[Event]) -> DeliveryResult<Batch> {
+        let mut counts = DeliveryCounts::default();
+        let mut prepared = Vec::with_capacity(events.len());
+        for (index, event) in events.iter().enumerate() {
+            prepared.extend(counts.usable(index, row(event)).map(|row| (index, row)));
         }
         self.prepare_columns(&prepared).await?;
         let mut body = Vec::new();
-        let mut unmapped_fields = 0;
-        let mut written = 0;
-        for mut row in prepared.into_iter().chain(rows) {
-            written += 1;
-            unmapped_fields += preserve_unmapped(&mut row, &self.columns)?;
+        let mut rows = Vec::with_capacity(prepared.len());
+        for (index, mut row) in prepared {
+            match preserve_unmapped(&mut row, &self.columns) {
+                Ok(moved) => counts.unmapped_fields += moved,
+                Err(Failure::Reject(error)) => {
+                    counts.reject(index, &error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
             serde_json::to_writer(&mut body, &row).context("could not encode warehouse row")?;
             body.push(b'\n');
+            rows.push((index, body.len()));
         }
-        if written == 0 {
-            return Ok(DeliveryCounts::default());
-        }
+        Ok(Batch { counts, body: body.into(), rows })
+    }
+
+    async fn insert(&self, body: Bytes) -> DeliveryResult<()> {
         let sql = format!("INSERT INTO `{}`.`{}` FORMAT JSONEachRow", self.database, self.table);
         command(
             self.request()
@@ -96,8 +175,7 @@ impl ClickHouse {
                 ])
                 .body(body),
         )
-        .await?;
-        Ok(DeliveryCounts { written, unmapped_fields, ..DeliveryCounts::default() })
+        .await
     }
 
     fn request(&self) -> RequestBuilder {
@@ -113,7 +191,7 @@ impl ClickHouse {
         self.string_column_prefixes.iter().any(|prefix| name.starts_with(prefix))
     }
 
-    async fn prepare_columns(&mut self, rows: &[Event]) -> DeliveryResult<()> {
+    async fn prepare_columns(&mut self, rows: &[(usize, Event)]) -> DeliveryResult<()> {
         if self.checked_at.is_none_or(|t| t.elapsed() >= SCHEMA_REFRESH) {
             self.columns = self.load_columns().await?;
             if !self.columns.get(UNMAPPED).is_some_and(|kind| kind == "String") {
@@ -129,7 +207,7 @@ impl ClickHouse {
         let room = MAX_MANAGED_COLUMNS
             .saturating_sub(self.columns.keys().filter(|n| self.manages(n)).count());
         let mut names = BTreeSet::new();
-        for (name, value) in rows.iter().flatten() {
+        for (name, value) in rows.iter().flat_map(|(_, row)| row) {
             if value.is_string()
                 && self.manages(name)
                 && name != UNMAPPED_COUNT
@@ -169,7 +247,7 @@ impl ClickHouse {
     }
 }
 
-fn preserve_unmapped(row: &mut Event, columns: &BTreeMap<String, String>) -> Result<usize> {
+fn preserve_unmapped(row: &mut Event, columns: &BTreeMap<String, String>) -> DeliveryResult<usize> {
     let mut unmapped = Event::new();
     row.retain(|name, value| {
         let keep = !matches!(name.as_str(), UNMAPPED | UNMAPPED_COUNT)
@@ -182,12 +260,15 @@ fn preserve_unmapped(row: &mut Event, columns: &BTreeMap<String, String>) -> Res
     let count = unmapped.len();
     if count > 0 {
         for name in ["message_id", "timestamp", "received_at", "sent_at", "type"] {
-            ensure!(
-                !unmapped.contains_key(name),
-                "required ClickHouse column {name} is missing or incompatible"
-            );
+            let Some(value) = unmapped.get(name) else { continue };
+            let error =
+                anyhow::anyhow!("required ClickHouse column {name} is missing or incompatible");
+            return Err(match columns.contains_key(name) && !value.is_string() {
+                true => Failure::Reject(error),
+                false => Failure::Stop(error),
+            });
         }
-        row.insert(UNMAPPED.into(), Value::String(serde_json::to_string(&unmapped)?));
+        row.insert(UNMAPPED.into(), Value::String(Value::Object(unmapped).to_string()));
         if columns.get(UNMAPPED_COUNT).is_some_and(|kind| kind == "Int64") {
             row.insert(UNMAPPED_COUNT.into(), Value::from(count));
         }
@@ -345,20 +426,6 @@ mod tests {
         value.as_object().unwrap().clone()
     }
 
-    #[test]
-    fn a_colliding_event_is_dropped_instead_of_stopping_delivery() {
-        let colliding = event(json!({
-            "eventType": "page", "event": {"type": "page"}, "type": "identify",
-            "messageId": "a", "timestamp": "2026-12-20T23:32:06Z", "context": {}
-        }));
-        let fine = event(json!({
-            "type": "track", "event": "ok", "messageId": "b", "timestamp": "2026-12-20T23:32:06Z"
-        }));
-        assert!(row(&colliding).is_err());
-        assert!(usable(&colliding, row(&colliding)).is_none());
-        assert_eq!(usable(&fine, row(&fine)).unwrap()["event"], "ok");
-    }
-
     #[tokio::test]
     async fn valid_events_in_the_same_batch_are_still_inserted() {
         use std::sync::{Arc, Mutex};
@@ -395,6 +462,7 @@ mod tests {
         let mut sink = ClickHouse::new(&url, "db".into(), "events".into(), None).unwrap();
         let counts = sink.deliver(&[track("a"), colliding.clone(), track("b")]).await.unwrap();
         assert_eq!(counts.written, 2);
+        assert_eq!(counts.rejected.iter().map(|r| r.index).collect::<Vec<_>>(), [1]);
         let body = String::from_utf8(inserted.lock().unwrap().clone()).unwrap();
         let ids: Vec<_> = body
             .lines()

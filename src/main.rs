@@ -45,7 +45,9 @@ async fn main() -> ExitCode {
         .init();
     let args: Vec<_> = env::args().skip(1).collect();
     let result = match args.as_slice() {
-        [cmd, kind] if cmd == "deliver" => delivery::from_env(kind).await,
+        [cmd, kind] if cmd == "deliver" && matches!(kind.as_str(), "clickhouse" | "mixpanel") => {
+            delivery::supervise(kind, || delivery::from_env(kind.clone())).await
+        }
         [] => ingest::serve().await,
         _ => Err(anyhow::anyhow!("usage: event-relay [deliver clickhouse|mixpanel]")),
     };
