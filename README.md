@@ -45,7 +45,8 @@ The chart runs a StatefulSet of `replicas` pods (default 2), spread over nodes. 
 
 - A failed pod restarts and its workers resume from their cursors. Its undelivered events wait in its volume, so to survive node loss use a storage class that can reattach elsewhere, such as replicated Longhorn.
 - Order across pods is not preserved and delivery can repeat events, so destinations must tolerate both (`ReplacingMergeTree`, Mixpanel `$insert_id`).
-- While a sink is down or rejects a delivery the pod stays ready and its log grows until `wal.maxBytes` (default 8 GiB, keep it below `wal.size`); then that pod answers 503 and the others keep accepting.
+- While a sink is down or its worker cannot run, the pod stays ready and its log grows until `wal.maxBytes` (default 8 GiB); then that pod answers 503 and the others keep accepting. Keep `wal.maxBytes` at least 1 GiB below `wal.size`, which leaves room for both quarantine files.
+- Pods stay ready with a broken worker, so a rollout does not stop on wrong sink settings. Containers read their Secrets only when they start: restart the pods after fixing one.
 - Rolling restarts update one pod at a time; clients that retry lose nothing.
 - Scaling down or uninstalling keeps the volumes. Scale back up, or let the pod's sinks drain, before deleting an orphaned `wal-*` claim.
 
@@ -66,15 +67,23 @@ Run the worker next to ingest, mounting the same `ANALYTICS_WAL_DIR`, with one o
 - `deliver clickhouse`: inserts a flattened row. See the [schema fixture](src/tests/delivery.rs) for examples of the generated columns.
 - `deliver mixpanel`: sends events to the configured Mixpanel region and writes profile updates.
 
-A worker exits only when it cannot start, for example on invalid settings or an unreadable cursor. Any later error that blocks delivery is logged at `error` and retried from the cursor, with a delay that doubles up to 30 seconds, until it succeeds. Nothing is skipped, and in Kubernetes the pod stays ready, so watch the worker logs for `delivery stopped, retrying from the cursor`.
+An event that the sink will never take does not hold back the ones behind it. The worker finds it by splitting the refused batch, appends it to `<sink>.quarantine.jsonl` in `ANALYTICS_WAL_DIR`, flushes that file to disk and only then moves on. This covers malformed events, events and profile updates that Mixpanel refuses, and values that ClickHouse cannot store. Each line holds the whole event, the reason, the time and the log position. A replayed delivery can write an event twice, so compare `messageId`. The file is never deleted or shortened. At 512 MiB per sink the worker stops, with events waiting in the log, until you move the file away.
+
+Any other error, such as wrong credentials, a missing table or an unreachable sink, is retried from the cursor with a delay that doubles up to 30 seconds. Nothing is skipped. A worker that cannot start or panics is restarted inside its process, because a container that exits would make the pod unready and stop ingest.
+
+Pod readiness therefore says nothing about delivery. Alert on these `error` logs:
+
+- `event quarantined`: an event needs a look.
+- `delivery stopped, retrying from the cursor`: a sink is stuck.
+- `delivery worker failed, restarting it`: a worker cannot run.
 
 ClickHouse uses `ANALYTICS_CLICKHOUSE_DATABASE` and `ANALYTICS_CLICKHOUSE_TABLE`. To authenticate, set `ANALYTICS_CLICKHOUSE_USER` and `ANALYTICS_CLICKHOUSE_PASSWORD`. Scope the worker's permissions to its destination.
 
-The table needs a `_unmapped_data String` column. Fields without a matching column, and String, Boolean, or numeric values that do not fit their column's type, are kept there as JSON instead of blocking delivery. If present as `Int64`, `unmapped_column_count` records how many fields were moved. The worker needs access to column metadata and re-reads it every 30 seconds. Missing required event metadata, other ClickHouse errors, and malformed records still block delivery.
+The table needs a `_unmapped_data String` column. Fields without a matching column, and String, Boolean, or numeric values that do not fit their column's type, are kept there as JSON instead of blocking delivery. If present as `Int64`, `unmapped_column_count` records how many fields were moved. The worker needs access to column metadata and re-reads it every 30 seconds. A required column that is missing, other ClickHouse errors, and unreadable log records still block delivery.
 
 To add real String columns for new fields instead, set `ANALYTICS_CLICKHOUSE_STRING_COLUMN_PREFIXES` to a space-separated list of narrow prefixes ending in `_`, such as `experiment_`. The worker then also needs `ALTER ADD COLUMN` on the table. It adds eligible columns before inserting, with a limit of 64 matching columns including existing ones; excess fields go to `_unmapped_data`. Use one schema-evolving writer per table.
 
-Mixpanel uses `ANALYTICS_MIXPANEL_PROJECT_ID`, `ANALYTICS_MIXPANEL_TOKEN`, `ANALYTICS_MIXPANEL_USER`, `ANALYTICS_MIXPANEL_PASSWORD`, and `ANALYTICS_MIXPANEL_GROUP_KEY`. Use the HTTPS endpoint for your project region. Events with Jitsu's bot user-agent keywords are skipped, and each `identify` also sends an `Identify` event after updating the profile. Strings in event properties are cut to 255 characters, as Mixpanel does itself, so that one long value does not push the event over Mixpanel's 1 MB limit. Events that Mixpanel rejects from an import are logged with its reason and dropped; a rejected profile update still blocks delivery.
+Mixpanel uses `ANALYTICS_MIXPANEL_PROJECT_ID`, `ANALYTICS_MIXPANEL_TOKEN`, `ANALYTICS_MIXPANEL_USER`, `ANALYTICS_MIXPANEL_PASSWORD`, and `ANALYTICS_MIXPANEL_GROUP_KEY`. Use the HTTPS endpoint for your project region. Events with Jitsu's bot user-agent keywords are skipped, and each `identify` also sends an `Identify` event after updating the profile. Strings in event properties are cut to 255 characters, as Mixpanel does itself, so that one long value does not push the event over Mixpanel's 1 MB limit.
 
 Ingest acknowledges after the log is flushed to disk, and returns 503 while the log is unwritable or full. A request that returns 503 or loses its connection may still have been stored. Reuse the same `messageId` on retry. The relay requests a TCP backlog of 512, but the OS may cap it lower. Reuse HTTP connections and bound simultaneous first requests below the effective listen queue; on a host capped at 128, 96 leaves room for other callers. Delivery is at least once: the cursor advances after sink acknowledgement and is written to a `.live` file without fsync after every delivery. A killed process can replay an in-flight batch. The durable cursor is fsynced at delivery boundaries after 32 records or 100 ms, and when the worker goes idle. Ingest truncates an incomplete final frame on startup. A checksum mismatch stops recovery or blocks delivery without deleting the damaged frame or later events.
 
@@ -82,7 +91,7 @@ Ingest acknowledges after the log is flushed to disk, and returns 503 while the 
 
 Logs go to stderr. Set `RUST_LOG` to control verbosity (default `info`; for example `RUST_LOG=event_relay=debug,warn`). Request rejections log at `warn`, log and sink failures at `warn` or `error`, and per-request and per-record detail at `debug`. Write keys and event contents are never logged.
 
-Delivery logs include the sink, log position (`segment:offset`), number of events processed, rows written to ClickHouse or events acknowledged by Mixpanel, bot-filtered events, and profile updates. ClickHouse failures include a numeric exception code when available.
+Delivery logs include the sink, log position (`segment:offset`), number of events processed, rows written to ClickHouse or events acknowledged by Mixpanel, bot-filtered events, profile updates, and quarantined events. ClickHouse failures include a numeric exception code when available.
 
 ## Develop
 

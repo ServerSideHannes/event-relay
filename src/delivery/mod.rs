@@ -1,5 +1,6 @@
 pub(crate) mod clickhouse;
 pub(crate) mod mixpanel;
+mod quarantine;
 
 use std::{
     collections::BTreeSet,
@@ -48,11 +49,32 @@ pub(super) struct DeliveryCounts {
     pub bot_filtered: usize,
     pub profile_updates: usize,
     pub unmapped_fields: usize,
+    pub rejected: Vec<Rejection>,
+}
+
+impl DeliveryCounts {
+    fn reject(&mut self, index: usize, reason: &anyhow::Error) {
+        self.rejected.push(Rejection { index, reason: format!("{reason:#}") });
+    }
+
+    /// Malformed client input is set aside: one bad event must not stall the whole log.
+    fn usable<T>(&mut self, index: usize, result: Result<T>) -> Option<T> {
+        result.inspect_err(|error| self.reject(index, error)).ok()
+    }
+}
+
+/// An event the sink will never take, by its index in the delivered batch.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Rejection {
+    pub index: usize,
+    pub reason: String,
 }
 
 #[derive(Debug)]
 pub enum Failure {
     Retry(&'static str, Option<Duration>),
+    /// The sink refused the content of the request, so sending it again cannot help.
+    Reject(anyhow::Error),
     Stop(anyhow::Error),
 }
 
@@ -63,19 +85,6 @@ impl From<anyhow::Error> for Failure {
 }
 
 pub type DeliveryResult<T> = std::result::Result<T, Failure>;
-
-/// Malformed client input is logged and dropped: one bad event must not stall the whole log.
-pub(super) fn usable<T>(event: &Event, result: Result<T>) -> Option<T> {
-    result
-        .inspect_err(|error| {
-            tracing::warn!(
-                message_id = text(event, "messageId"),
-                error = %error,
-                "dropping malformed event"
-            );
-        })
-        .ok()
-}
 
 pub fn http() -> Result<Client> {
     Ok(Client::builder()
@@ -107,6 +116,9 @@ pub async fn sent(request: reqwest::RequestBuilder) -> DeliveryResult<Response> 
     })?;
     let status = response.status();
     let clickhouse_code = clickhouse_exception_code(&response);
+    if let Some(code) = clickhouse_code.filter(|code| clickhouse::DATA_ERRORS.contains(code)) {
+        return Err(Failure::Reject(anyhow::anyhow!("ClickHouse exception code {code}")));
+    }
     if status.is_server_error()
         || matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT)
     {
@@ -132,18 +144,58 @@ pub async fn accepted(request: reqwest::RequestBuilder) -> DeliveryResult<Respon
     if status.is_success() {
         return Ok(response);
     }
+    Err(match clickhouse_exception_code(&response) {
+        Some(code) => Failure::Stop(anyhow::anyhow!(
+            "ClickHouse exception code {code}: sink returned HTTP {status}"
+        )),
+        None => refused(status),
+    })
+}
+
+/// Other client errors, such as 401 or 404, point at our settings and not at the events.
+fn refused(status: StatusCode) -> Failure {
     let error = anyhow::anyhow!("sink returned HTTP {status}");
-    Err(Failure::Stop(match clickhouse_exception_code(&response) {
-        Some(code) => error.context(format!("ClickHouse exception code {code}")),
-        None => error,
-    }))
+    match status {
+        StatusCode::BAD_REQUEST
+        | StatusCode::PAYLOAD_TOO_LARGE
+        | StatusCode::UNPROCESSABLE_ENTITY => Failure::Reject(error),
+        _ => Failure::Stop(error),
+    }
 }
 
 fn clickhouse_exception_code(response: &Response) -> Option<u32> {
     header_value(response.headers(), "x-clickhouse-exception-code").parse().ok()
 }
 
-pub async fn from_env(kind: &str) -> Result<()> {
+/// Keeps a worker going in this process whatever ends it, including a panic. In Kubernetes a worker
+/// container that exits makes the whole pod unready and takes its healthy ingest out of the Service.
+pub async fn supervise<F>(kind: &str, start: impl Fn() -> F) -> Result<()>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    let mut delay = MIN_BACKOFF;
+    loop {
+        let error = match tokio::spawn(start()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error,
+            Err(panic) => panic.into(),
+        };
+        tracing::error!(
+            worker = kind,
+            error = format!("{error:#}"),
+            ?delay,
+            "delivery worker failed, restarting it"
+        );
+        tokio::select! {
+            () = sleep(delay) => {}
+            () = shutdown() => return Ok(()),
+        }
+        delay = (delay * 2).min(MAX_BACKOFF);
+    }
+}
+
+pub async fn from_env(kind: String) -> Result<()> {
+    let kind = kind.as_str();
     let source_list = env::var("ANALYTICS_DELIVERY_SOURCES")?;
     let sources = source_list.split_whitespace().map(str::to_owned).collect();
     let url = env::var("ANALYTICS_SINK_URL")?;
@@ -249,8 +301,8 @@ impl Cursor {
 /// long the log keeps delivered segments. The cursor advances after the sink acknowledges, so a
 /// crash can replay the in-flight delivery (at-least-once; the sinks deduplicate replays).
 ///
-/// Once started, delivery errors are retried, not returned: a worker that exits makes the whole pod
-/// unready and takes its healthy ingest out of the Service.
+/// Once started, delivery errors are retried, not returned. Events the sink will never take go to
+/// `<name>.quarantine.jsonl` before the cursor passes them.
 pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, mut sink: Sink) -> Result<()> {
     ensure!(!sources.is_empty(), "at least one delivery source must be configured");
     let mut cursor = Cursor::open(dir, name, Reader::oldest(dir)?)?;
@@ -271,7 +323,7 @@ async fn keep_delivering(
     let mut failed_at = None;
     loop {
         let reader = Reader::new(dir, cursor.pos);
-        let Err(error) = deliver(cursor, reader, sources, sink).await;
+        let Err(error) = deliver(dir, name, cursor, reader, sources, sink).await;
         if failed_at.replace(cursor.pos) != Some(cursor.pos) {
             backoff = MIN_BACKOFF;
         }
@@ -290,6 +342,8 @@ async fn keep_delivering(
 }
 
 async fn deliver(
+    dir: &Path,
+    name: &str,
     cursor: &mut Cursor,
     mut reader: Reader,
     sources: &BTreeSet<String>,
@@ -373,7 +427,16 @@ async fn deliver(
                 Sink::Mixpanel(mp) => mp.deliver(&events).await,
             };
             match result {
-                Ok(DeliveryCounts { written, bot_filtered, profile_updates, unmapped_fields }) => {
+                Ok(DeliveryCounts {
+                    written,
+                    bot_filtered,
+                    profile_updates,
+                    unmapped_fields,
+                    rejected,
+                }) => {
+                    if !rejected.is_empty() {
+                        quarantine::store(dir, name, &at, &events, &rejected)?;
+                    }
                     if attempts > 0 {
                         tracing::info!(at, sink = sink_name, attempts, "delivery recovered");
                     }
@@ -386,6 +449,7 @@ async fn deliver(
                         bot_filtered,
                         profile_updates,
                         unmapped_fields,
+                        quarantined = rejected.len(),
                         "delivered"
                     );
                     break;
@@ -404,7 +468,7 @@ async fn deliver(
                     sleep(delay).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
-                Err(Failure::Stop(error)) => {
+                Err(Failure::Stop(error) | Failure::Reject(error)) => {
                     return Err(error)
                         .with_context(|| format!("delivery stopped at {at} (sink={sink_name})"));
                 }

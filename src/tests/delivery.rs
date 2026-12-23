@@ -101,6 +101,12 @@ async fn mixpanel(
             let reply = json!({"num_records_imported": imported, "failed_records": failed});
             (StatusCode::BAD_REQUEST, Json(reply)).into_response()
         }
+        5 if route == "import"
+            && body.as_array().unwrap().iter().any(|event| event["event"] == "rejected") =>
+        {
+            StatusCode::PAYLOAD_TOO_LARGE.into_response()
+        }
+        6 => StatusCode::UNAUTHORIZED.into_response(),
         _ if route == "import" => {
             Json(json!({"num_records_imported": body.as_array().unwrap().len()})).into_response()
         }
@@ -191,6 +197,11 @@ async fn wait_requests(state: &Mock, count: usize) -> Result<()> {
     })
     .await
     .with_context(|| format!("the worker should send {count} requests"))
+}
+
+fn quarantined(dir: &Path, name: &str) -> Vec<Value> {
+    let text = fs::read_to_string(dir.join(format!("{name}.quarantine.jsonl"))).unwrap_or_default();
+    text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
 async fn append(stream: &Wal, source: &str, mut events: Vec<Value>) -> Result<()> {
@@ -351,7 +362,7 @@ async fn mixpanel_splits_large_server_records_at_the_import_limit() -> Result<()
 }
 
 #[tokio::test]
-async fn mixpanel_drops_rejected_events_and_shortens_long_strings() -> Result<()> {
+async fn mixpanel_sets_rejected_events_aside_and_shortens_long_strings() -> Result<()> {
     let (state, url, server) = serve_mock(String::new(), 4).await?;
     let sink = mixpanel_sink(&url, "local-rejected")?;
     let events = ["first", "rejected", "second"].map(|name| {
@@ -363,6 +374,7 @@ async fn mixpanel_drops_rejected_events_and_shortens_long_strings() -> Result<()
     });
     let counts = sink.deliver(&events).await.expect("a rejected event must not stop delivery");
     assert_eq!(counts.written, 2);
+    assert_eq!(counts.rejected.iter().map(|r| r.index).collect::<Vec<_>>(), [1]);
     server.abort();
     let requests = state.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
@@ -373,37 +385,128 @@ async fn mixpanel_drops_rejected_events_and_shortens_long_strings() -> Result<()
     Ok(())
 }
 
+/// The 2026-12-22 outage: one event the sink refuses must cost nothing but that event, which stays
+/// on disk across a worker restart.
 #[tokio::test]
-async fn a_rejected_profile_is_retried_from_the_cursor_without_stopping_the_worker() -> Result<()> {
-    let (state, url, server) = serve_mock(String::new(), 3).await?;
-    let dir = crate::wal::scratch("profile");
+async fn a_refused_event_is_quarantined_durably_and_later_events_are_delivered() -> Result<()> {
+    let (state, url, server) = serve_mock(String::new(), 5).await?;
+    let sink = || mixpanel_sink(&url, "local-poison").map(Sink::Mixpanel);
+    let dir = crate::wal::scratch("poison");
     let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?;
-    for id in ["first", "second"] {
-        append(&log, "app", vec![json!({"type":"track","event":id,"messageId":id,"userId":"u"})])
-            .await?;
+    let track = |id: &str| json!({"type":"track","event":id,"messageId":id,"userId":"u"});
+    for id in ["first", "rejected", "second", "third"] {
+        append(&log, "app", vec![track(id)]).await?;
     }
-    append(&log, "app", vec![json!({"type":"group","groupId":"g"})]).await?;
-    append(&log, "app", vec![json!({"type":"track","event":"third","messageId":"3","userId":"u"})])
-        .await?;
-    let worker = prepare(&dir, "mixpanel", Sink::Mixpanel(mixpanel_sink(&url, "local-group")?));
-    wait_requests(&state, 4).await?;
-    assert!(!worker.is_finished(), "a failing sink must not end the worker");
-    assert_eq!(next(&dir, "mixpanel"), Some(2), "the rejected record is not skipped");
-    state.mixpanel_mode.store(2, Ordering::SeqCst);
+    let worker = prepare(&dir, "mixpanel", sink()?);
     wait(&dir, "mixpanel", 4).await?;
     worker.abort();
+    let _ = worker.await;
+
+    append(&log, "app", vec![track("rejected")]).await?;
+    append(&log, "app", vec![track("fourth")]).await?;
+    let worker = prepare(&dir, "mixpanel", sink()?);
+    wait(&dir, "mixpanel", 6).await?;
+    worker.abort();
     server.abort();
+
+    let kept = quarantined(&dir, "mixpanel");
+    assert_eq!(kept.len(), 2, "the restart keeps the first one and adds the second: {kept:?}");
+    for line in &kept {
+        assert_eq!(line["event"]["messageId"], "rejected");
+        assert_eq!(line["event"]["userId"], "u", "the whole event is kept");
+        assert_eq!(line["reason"], "sink returned HTTP 413 Payload Too Large");
+    }
     let requests = state.requests.lock().unwrap();
-    let (last, retries) = requests[1..].split_last().unwrap();
-    assert_eq!(requests[0].1[0]["event"], "first");
-    assert_eq!(requests[0].1[1]["event"], "second");
-    assert!(retries.iter().all(|request| *request == retries[0] && request.0 == "groups"));
-    assert_eq!(last.1[0]["event"], "third");
+    let delivered: Vec<_> = requests
+        .iter()
+        .map(|(_, body)| body.as_array().unwrap().iter().map(|e| e["event"].clone()))
+        .filter(|batch| batch.clone().all(|event| event != "rejected"))
+        .flatten()
+        .collect();
+    assert_eq!(delivered, ["first", "second", "third", "fourth"]);
     Ok(())
 }
 
 #[tokio::test]
-async fn mixpanel_drops_malformed_events_and_delivers_the_rest() -> Result<()> {
+async fn bad_credentials_hold_events_back_instead_of_quarantining_them() -> Result<()> {
+    let (state, url, server) = serve_mock(String::new(), 6).await?;
+    let dir = crate::wal::scratch("credentials");
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?;
+    append(&log, "app", vec![json!({"type":"track","event":"a","messageId":"a","userId":"u"})])
+        .await?;
+    let worker = prepare(&dir, "mixpanel", Sink::Mixpanel(mixpanel_sink(&url, "local-auth")?));
+    wait_requests(&state, 3).await?;
+    assert!(quarantined(&dir, "mixpanel").is_empty());
+    assert_ne!(next(&dir, "mixpanel"), Some(1), "the event is not skipped");
+    state.mixpanel_mode.store(2, Ordering::SeqCst);
+    wait(&dir, "mixpanel", 1).await?;
+    worker.abort();
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_that_panics_or_cannot_start_is_restarted_while_the_log_takes_writes() -> Result<()>
+{
+    let (_state, url, server) = serve_mock(String::new(), 2).await?;
+    let dir = crate::wal::scratch("supervise");
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?;
+    fs::write(dir.join("mixpanel.cursor"), "not a cursor")?;
+    let starts = Arc::new(AtomicU8::new(0));
+    let worker = tokio::spawn({
+        let (dir, starts) = (dir.clone(), starts.clone());
+        async move {
+            delivery::supervise("mixpanel", || {
+                let first = starts.fetch_add(1, Ordering::SeqCst) == 0;
+                let (dir, url) = (dir.clone(), url.clone());
+                async move {
+                    assert!(!first, "a bug in the worker");
+                    let sink = Sink::Mixpanel(mixpanel_sink(&url, "local-supervise")?);
+                    delivery::run(&dir, "mixpanel", ["app".into()].into(), sink).await
+                }
+            })
+            .await
+        }
+    });
+    timeout(Duration::from_secs(20), async {
+        while starts.load(Ordering::SeqCst) < 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(!worker.is_finished());
+    append(&log, "app", vec![json!({"type":"track","event":"a","messageId":"a","userId":"u"})])
+        .await?;
+    assert!(log.ready());
+    fs::remove_file(dir.join("mixpanel.cursor"))?;
+    wait(&dir, "mixpanel", 1).await?;
+    worker.abort();
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rejected_profile_is_quarantined_and_does_not_hold_back_the_log() -> Result<()> {
+    let (state, url, server) = serve_mock(String::new(), 3).await?;
+    let dir = crate::wal::scratch("profile");
+    let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?;
+    append(&log, "app", vec![json!({"type":"group","groupId":"g","messageId":"g"})]).await?;
+    append(&log, "app", vec![json!({"type":"track","event":"a","messageId":"a","userId":"u"})])
+        .await?;
+    let worker = prepare(&dir, "mixpanel", Sink::Mixpanel(mixpanel_sink(&url, "local-group")?));
+    wait(&dir, "mixpanel", 2).await?;
+    worker.abort();
+    server.abort();
+    let kept = quarantined(&dir, "mixpanel");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["event"]["groupId"], "g");
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests.iter().map(|(route, _)| route).collect::<Vec<_>>(), ["groups", "import"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixpanel_sets_malformed_events_aside_and_delivers_the_rest() -> Result<()> {
     let (state, url, server) = serve_mock(String::new(), 2).await?;
     let dir = crate::wal::scratch("malformed");
     let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?;
@@ -432,6 +535,9 @@ async fn mixpanel_drops_malformed_events_and_delivers_the_rest() -> Result<()> {
         .flat_map(|(_, body)| body.as_array().unwrap().iter().map(|e| e["event"].clone()))
         .collect();
     assert_eq!(events, ["first", "second"]);
+    let kept = quarantined(&dir, "mixpanel");
+    let ids: Vec<_> = kept.iter().map(|line| &line["event"]["messageId"]).collect();
+    assert_eq!(ids, ["g", "i", "a", "nameless"]);
     assert!(requests.iter().all(|(route, _)| route == "import"), "no profile updates sent");
     Ok(())
 }
@@ -530,6 +636,57 @@ async fn unmapped_fields_do_not_block_clickhouse_delivery() -> Result<()> {
     worker.abort();
     assert_eq!(sql(&ch, &parts).await?.parse::<usize>()?, before + 2);
     assert_eq!(sql(&ch, &format!("SELECT count(), uniqExact(credits_cost) FROM default.{table} WHERE message_id='queued'")).await?, "300\t300");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated ClickHouse"]
+async fn clickhouse_quarantines_only_the_rows_it_cannot_store() -> Result<()> {
+    let ch = env::var("TEST_CLICKHOUSE_URL")?;
+    let dir = crate::wal::scratch("clickhouse-poison");
+    let table = format!("events_{}", uuid::Uuid::new_v4().simple());
+    sql(
+        &ch,
+        &format!(
+            "CREATE TABLE default.{table} (message_id String, timestamp DateTime64(6), type String,
+         event String, dropped String, _unmapped_data String,
+         CONSTRAINT short CHECK length(event) < 20) ENGINE = MergeTree ORDER BY message_id"
+        ),
+    )
+    .await?;
+    let auth = || Some(("analytics-test".into(), "analytics-test".into()));
+    let mut sink = ClickHouse::new(&ch, "default".into(), table.clone(), auth())?;
+    let event = |id: usize, name: &str, at: &str| {
+        let event = json!({"messageId":id.to_string(),"type":"track","event":name,"timestamp":at,
+            "properties":{"dropped":"x"}});
+        event.as_object().unwrap().clone()
+    };
+    let at = "2026-12-22T10:17:46Z";
+    let events: Vec<_> = (0..300)
+        .map(|id| match id {
+            7 => event(id, "ok", "not a time"),
+            201 => event(id, "longer than the constraint", at),
+            _ => event(id, "ok", at),
+        })
+        .collect();
+    let counts = sink.deliver(&events).await.expect("bad rows must not stop delivery");
+    assert_eq!(counts.rejected.iter().map(|r| r.index).collect::<Vec<_>>(), [7, 201]);
+    assert_eq!(counts.written, 298);
+    let count = format!("SELECT count(), uniqExact(message_id) FROM default.{table}");
+    assert_eq!(sql(&ch, &count).await?, "298\t298");
+
+    sql(&ch, &format!("ALTER TABLE default.{table} DROP COLUMN dropped")).await?;
+    let counts = sink.deliver(&events[10..20]).await.expect("a schema change is not a bad row");
+    assert_eq!((counts.written, counts.rejected.len()), (10, 0));
+
+    sql(&ch, &format!("DROP TABLE default.{table}")).await?;
+    let worker = prepare(&dir, "clickhouse", Sink::ClickHouse(sink));
+    let log = Wal::open(&dir, u64::MAX, vec![])?;
+    append(&log, "app", vec![json!(events[0])]).await?;
+    sleep(Duration::from_secs(4)).await;
+    assert!(quarantined(&dir, "clickhouse").is_empty(), "a missing table is not a bad row");
+    assert_ne!(next(&dir, "clickhouse"), Some(1));
+    worker.abort();
     Ok(())
 }
 
@@ -658,13 +815,6 @@ async fn local_delivery_contract() -> Result<()> {
     wait_requests(&state, sent + 2).await?;
     assert!(!mx_worker.is_finished(), "an unconfirmed import must not end the worker");
     assert_eq!(next(&dir, &mixpanel_cursor), Some(1));
-
-    state.mixpanel_mode.store(3, Ordering::SeqCst);
-    wait(&dir, &mixpanel_cursor, 3).await?;
-    let sent = state.requests.lock().unwrap().len();
-    wait_requests(&state, sent + 2).await?;
-    assert!(!mx_worker.is_finished(), "a rejected profile must not end the worker");
-    assert_eq!(next(&dir, &mixpanel_cursor), Some(3));
 
     state.mixpanel_mode.store(2, Ordering::SeqCst);
     wait(&dir, &mixpanel_cursor, 4).await?;
