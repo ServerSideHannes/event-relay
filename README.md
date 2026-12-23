@@ -25,6 +25,8 @@ curl -fsS http://localhost:3049/api/s/track \
 
 To use the browser SDK, load `<script async src="http://localhost:3049/p.js" data-write-key="demo:fixture"></script>` from an allowed origin. The SDK tracks the initial page view; use `window.jitsuQ` to register a callback and send additional events.
 
+The relay serves the SDK with a small addition: an event that fails with a network error or HTTP 408, 429 or 5xx is kept in the page's `localStorage` and sent again until it succeeds, also after a reload. It keeps up to 1 million characters per site, dropping the oldest event first, for up to seven days. Events keep their original `timestamp` and `messageId`.
+
 By default Event Relay uses the socket peer IP. If the collector is reachable only through proxies you control, set `ANALYTICS_TRUSTED_PROXIES` to a space-separated list of their CIDRs. Each trusted proxy must append the address of its immediate peer to `X-Forwarded-For` or replace the header with an authoritative chain. Relay walks from the right and stops at the first untrusted address. Never trust a shared pod or client network: anyone in that range can supply forwarding headers.
 
 Server sources use `POST /v1/batch` with `{"batch":[{"type":"track","event":"demo","userId":"test"}]}` and a server write key. Use RFC 3339 for `sentAt` and `timestamp`. Both the request and its normalized log record must fit within 2 MiB. `/ready` checks that the log is writable and not full, not delivery to a sink.
@@ -71,7 +73,14 @@ An event that the sink will never take does not hold back the ones behind it. Th
 
 Any other error, such as wrong credentials, a missing table or an unreachable sink, is retried from the cursor with a delay that doubles up to 30 seconds. Nothing is skipped. A worker that cannot start or panics is restarted inside its process, because a container that exits would make the pod unready and stop ingest.
 
-Pod readiness therefore says nothing about delivery. Alert on these `error` logs:
+Pod readiness therefore says nothing about delivery. Ingest serves Prometheus metrics for every sink in `ANALYTICS_WAL_CONSUMERS` at `/metrics` on the same port, also when a worker is not running. The chart's `IngressRoute` does not publish that path.
+
+- `event_relay_undelivered_bytes{sink}`: log bytes the sink still has to deliver.
+- `event_relay_last_delivery_timestamp_seconds{sink}`: when the sink last moved through the log. A sink is stuck when this is old while undelivered bytes stay above zero.
+- `event_relay_quarantine_bytes{sink}`: size of the quarantine file. Growth means new rejected events.
+- `event_relay_log_bytes`: size of the log on disk.
+
+The reasons are in these `error` logs:
 
 - `event quarantined`: an event needs a look.
 - `delivery stopped, retrying from the cursor`: a sink is stuck.

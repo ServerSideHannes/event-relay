@@ -25,6 +25,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/kubeconform.tgz" -C "$RUNNER_TEMP" kubeconform
           helm template r charts/event-relay --set-string workers.clickhouse=ch --set-string workers.mixpanel=mp --set-string ingress.host=relay.example.com |
             "$RUNNER_TEMP/kubeconform" -strict -summary -ignore-missing-schemas
+      - name: Test the browser retry queue
+        run: node --test src/ingest/retry.test.mjs
       - name: Start a disposable ClickHouse
         run: |
           docker run -d --name test-clickhouse -p 127.0.0.1:18123:8123 \
