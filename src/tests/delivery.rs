@@ -91,6 +91,16 @@ async fn mixpanel(
         1 => {
             Json(json!({"num_records_imported": 1, "failed_records":[{"index":1}]})).into_response()
         }
+        4 if route == "import" => {
+            let events = body.as_array().unwrap();
+            let failed: Vec<_> = (0..events.len())
+                .filter(|&index| events[index]["event"] == "rejected")
+                .map(|index| json!({"index": index, "field": "properties.time"}))
+                .collect();
+            let imported = events.len() - failed.len();
+            let reply = json!({"num_records_imported": imported, "failed_records": failed});
+            (StatusCode::BAD_REQUEST, Json(reply)).into_response()
+        }
         _ if route == "import" => {
             Json(json!({"num_records_imported": body.as_array().unwrap().len()})).into_response()
         }
@@ -327,6 +337,29 @@ async fn mixpanel_splits_large_server_records_at_the_import_limit() -> Result<()
         requests.iter().map(|(_, b)| b.as_array().unwrap().len()).collect::<Vec<_>>(),
         [2000, 1]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixpanel_drops_rejected_events_and_shortens_long_strings() -> Result<()> {
+    let (state, url, server) = serve_mock(String::new(), 4).await?;
+    let sink = mixpanel_sink(&url, "local-rejected")?;
+    let events = ["first", "rejected", "second"].map(|name| {
+        let event = json!({"type":"track","event":name,"messageId":name,"userId":"u",
+            "timestamp":"2026-01-02T03:04:05Z","receivedAt":"2026-01-02T03:04:06Z",
+            "context":{"page":{"title":"é".repeat(2_000_000)}},
+            "properties":{"nested":{"list":["é".repeat(300)]}}});
+        event.as_object().unwrap().clone()
+    });
+    let counts = sink.deliver(&events).await.expect("a rejected event must not stop delivery");
+    assert_eq!(counts.written, 2);
+    server.abort();
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let props = &requests[0].1[0]["properties"];
+    for text in [&props["current_page_title"], &props["nested"]["list"][0]] {
+        assert_eq!(text.as_str().unwrap().chars().count(), 255);
+    }
     Ok(())
 }
 

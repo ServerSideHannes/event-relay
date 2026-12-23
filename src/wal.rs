@@ -318,6 +318,17 @@ impl Reader {
                     Ok(file) => file,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         let ids = segments(&self.dir)?;
+                        // Segments are only deleted from the front, so a cursor behind them
+                        // belongs to a worker that was left out of the consumers for a while.
+                        if let Some(&oldest) = ids.first().filter(|oldest| segment < **oldest) {
+                            tracing::warn!(
+                                segment,
+                                oldest,
+                                "cursor segment is gone, skipping ahead"
+                            );
+                            self.pos = Position { segment: oldest, offset: 0 };
+                            continue;
+                        }
                         ensure!(
                             ids.is_empty() || ids.contains(&segment),
                             "missing WAL segment {segment}"
@@ -522,6 +533,18 @@ mod tests {
         assert!(wal.publish(vec![2]).await.is_err());
         collect_once(&dir, &[], &wal.shared).unwrap();
         assert!(wal.ready(), "even a sub-segment limit must be reclaimable");
+    }
+
+    #[tokio::test]
+    async fn a_cursor_behind_the_log_resumes_at_the_oldest_segment() {
+        let dir = scratch("behind");
+        let wal = Wal::open(&dir, u64::MAX, vec![]).unwrap();
+        wal.publish(b"kept".to_vec()).await.unwrap();
+        drop(wal);
+        fs::rename(segment_path(&dir, 0), segment_path(&dir, 2)).unwrap();
+        let mut reader = Reader::new(&dir, Position { segment: 1, offset: 40 });
+        assert_eq!(reader.next().unwrap().unwrap(), b"kept");
+        assert_eq!(reader.position().segment, 2);
     }
 
     #[tokio::test]
