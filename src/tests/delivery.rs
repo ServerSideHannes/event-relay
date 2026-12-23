@@ -183,6 +183,16 @@ async fn wait(dir: &Path, name: &str, count: i64) -> Result<()> {
     Ok(())
 }
 
+async fn wait_requests(state: &Mock, count: usize) -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        while state.requests.lock().unwrap().len() < count {
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("the worker should send {count} requests"))
+}
+
 async fn append(stream: &Wal, source: &str, mut events: Vec<Value>) -> Result<()> {
     for event in &mut events {
         event["receivedAt"] = json!("2026-12-01T10:00:00.500000Z");
@@ -364,7 +374,7 @@ async fn mixpanel_drops_rejected_events_and_shortens_long_strings() -> Result<()
 }
 
 #[tokio::test]
-async fn mixpanel_checkpoints_tracks_before_a_rejected_profile() -> Result<()> {
+async fn a_rejected_profile_is_retried_from_the_cursor_without_stopping_the_worker() -> Result<()> {
     let (state, url, server) = serve_mock(String::new(), 3).await?;
     let dir = crate::wal::scratch("profile");
     let log = Wal::open(&dir, u64::MAX, vec!["mixpanel".into()])?;
@@ -373,16 +383,22 @@ async fn mixpanel_checkpoints_tracks_before_a_rejected_profile() -> Result<()> {
             .await?;
     }
     append(&log, "app", vec![json!({"type":"group","groupId":"g"})]).await?;
+    append(&log, "app", vec![json!({"type":"track","event":"third","messageId":"3","userId":"u"})])
+        .await?;
     let worker = prepare(&dir, "mixpanel", Sink::Mixpanel(mixpanel_sink(&url, "local-group")?));
-    let err = timeout(Duration::from_secs(5), worker).await??.unwrap_err();
-    assert!(format!("{err:#}").contains("rejected a profile update"));
-    assert_eq!(next(&dir, "mixpanel"), Some(2));
+    wait_requests(&state, 4).await?;
+    assert!(!worker.is_finished(), "a failing sink must not end the worker");
+    assert_eq!(next(&dir, "mixpanel"), Some(2), "the rejected record is not skipped");
+    state.mixpanel_mode.store(2, Ordering::SeqCst);
+    wait(&dir, "mixpanel", 4).await?;
+    worker.abort();
     server.abort();
     let requests = state.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
+    let (last, retries) = requests[1..].split_last().unwrap();
     assert_eq!(requests[0].1[0]["event"], "first");
     assert_eq!(requests[0].1[1]["event"], "second");
-    assert_eq!(requests[1].0, "groups");
+    assert!(retries.iter().all(|request| *request == retries[0] && request.0 == "groups"));
+    assert_eq!(last.1[0]["event"], "third");
     Ok(())
 }
 
@@ -638,19 +654,19 @@ async fn local_delivery_contract() -> Result<()> {
     assert_eq!(sql(&ch, "SELECT context_group_id, context_group_name FROM events FINAL WHERE message_id='company'").await?, "workspace\tExample Org");
 
     state.mixpanel_mode.store(1, Ordering::SeqCst);
-    let error = timeout(Duration::from_secs(10), mx_worker).await??.unwrap_err();
-    assert!(error.to_string().contains("delivery stopped at 0:"));
-    assert!(format!("{error:#}").contains("did not confirm every imported event"));
+    let sent = state.requests.lock().unwrap().len();
+    wait_requests(&state, sent + 2).await?;
+    assert!(!mx_worker.is_finished(), "an unconfirmed import must not end the worker");
     assert_eq!(next(&dir, &mixpanel_cursor), Some(1));
 
     state.mixpanel_mode.store(3, Ordering::SeqCst);
-    let mx_worker = prepare(&dir, &mixpanel_cursor, mix("local-primary")?);
-    let error = timeout(Duration::from_secs(10), mx_worker).await??.unwrap_err();
-    assert!(format!("{error:#}").contains("rejected a profile update"));
+    wait(&dir, &mixpanel_cursor, 3).await?;
+    let sent = state.requests.lock().unwrap().len();
+    wait_requests(&state, sent + 2).await?;
+    assert!(!mx_worker.is_finished(), "a rejected profile must not end the worker");
     assert_eq!(next(&dir, &mixpanel_cursor), Some(3));
 
     state.mixpanel_mode.store(2, Ordering::SeqCst);
-    let mx_worker = prepare(&dir, &mixpanel_cursor, mix("local-primary")?);
     wait(&dir, &mixpanel_cursor, 4).await?;
     {
         let requests = state.requests.lock().unwrap();

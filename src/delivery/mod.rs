@@ -3,6 +3,7 @@ pub(crate) mod mixpanel;
 
 use std::{
     collections::BTreeSet,
+    convert::Infallible,
     env,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
@@ -179,6 +180,8 @@ const BATCH_BYTES: usize = 256 * 1024;
 const SYNC_EVERY: u32 = 32;
 const SYNC_AFTER: Duration = Duration::from_millis(100);
 const LIVE_SIZE: usize = 128;
+const MIN_BACKOFF: Duration = Duration::from_millis(250);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 struct Cursor {
     path: PathBuf,
@@ -245,16 +248,45 @@ impl Cursor {
 /// Tails the write-ahead log in `dir` for one sink. `name` identifies its cursor, which gates how
 /// long the log keeps delivered segments. The cursor advances after the sink acknowledges, so a
 /// crash can replay the in-flight delivery (at-least-once; the sinks deduplicate replays).
+///
+/// Once started, delivery errors are retried, not returned: a worker that exits makes the whole pod
+/// unready and takes its healthy ingest out of the Service.
 pub async fn run(dir: &Path, name: &str, sources: BTreeSet<String>, mut sink: Sink) -> Result<()> {
     ensure!(!sources.is_empty(), "at least one delivery source must be configured");
     let mut cursor = Cursor::open(dir, name, Reader::oldest(dir)?)?;
-    let reader = Reader::new(dir, cursor.pos);
-    let result = tokio::select! {
-        result = deliver(&mut cursor, reader, &sources, &mut sink) => result,
-        () = shutdown() => Ok(()),
-    };
-    cursor.sync()?;
-    result
+    tokio::select! {
+        never = keep_delivering(dir, name, &mut cursor, &sources, &mut sink) => match never {},
+        () = shutdown() => cursor.sync(),
+    }
+}
+
+async fn keep_delivering(
+    dir: &Path,
+    name: &str,
+    cursor: &mut Cursor,
+    sources: &BTreeSet<String>,
+    sink: &mut Sink,
+) -> Infallible {
+    let mut backoff = MIN_BACKOFF;
+    let mut failed_at = None;
+    loop {
+        let reader = Reader::new(dir, cursor.pos);
+        let Err(error) = deliver(cursor, reader, sources, sink).await;
+        if failed_at.replace(cursor.pos) != Some(cursor.pos) {
+            backoff = MIN_BACKOFF;
+        }
+        tracing::error!(
+            worker = name,
+            error = format!("{error:#}"),
+            delay = ?backoff,
+            "delivery stopped, retrying from the cursor"
+        );
+        if let Err(error) = cursor.sync() {
+            tracing::error!(worker = name, error = format!("{error:#}"), "cursor sync failed");
+        }
+        sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
 }
 
 async fn deliver(
@@ -262,7 +294,7 @@ async fn deliver(
     mut reader: Reader,
     sources: &BTreeSet<String>,
     sink: &mut Sink,
-) -> Result<()> {
+) -> Result<Infallible> {
     let (sink_name, max_records, max_bytes) = match sink {
         Sink::ClickHouse(_) => ("clickhouse", 4096, 2 * 1024 * 1024),
         Sink::Mixpanel(_) => ("mixpanel", mixpanel::MAX_IMPORT_EVENTS as u32, 1024 * 1024),
@@ -334,7 +366,7 @@ async fn deliver(
             continue;
         }
         let at = format!("{}:{}", start.segment, start.offset);
-        let mut backoff = Duration::from_millis(250);
+        let mut backoff = MIN_BACKOFF;
         for attempts in 0u64.. {
             let result = match sink {
                 Sink::ClickHouse(ch) => ch.deliver(&events).await,
@@ -370,7 +402,7 @@ async fn deliver(
                     );
                     cursor.sync()?;
                     sleep(delay).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
                 Err(Failure::Stop(error)) => {
                     return Err(error)
