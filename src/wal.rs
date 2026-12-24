@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -195,6 +195,8 @@ impl Active {
 }
 
 pub struct Wal {
+    dir: PathBuf,
+    consumers: Vec<String>,
     jobs: mpsc::Sender<Job>,
     shared: Arc<Shared>,
 }
@@ -224,13 +226,54 @@ impl Wal {
         std::thread::Builder::new()
             .name("wal-writer".into())
             .spawn(move || active.write_loop(queue, writer_shared))?;
-        tokio::spawn(collect_garbage(dir.to_owned(), consumers, Arc::downgrade(&shared)));
-        Ok(Self { jobs, shared })
+        tokio::spawn(collect_garbage(dir.to_owned(), consumers.clone(), Arc::downgrade(&shared)));
+        Ok(Self { dir: dir.to_owned(), consumers, jobs, shared })
     }
 
     pub fn ready(&self) -> bool {
         !self.shared.failed.load(Ordering::Relaxed)
             && self.shared.total_bytes.load(Ordering::Relaxed) < self.shared.max_bytes
+    }
+
+    /// Prometheus text. Ingest reports for the workers, which have no port and may not be running.
+    pub fn metrics(&self) -> Result<String> {
+        let segments = segments(&self.dir)?
+            .into_iter()
+            .map(|id| Ok((id, file_len(&segment_path(&self.dir, id))?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut undelivered = String::new();
+        let mut delivered_at = String::new();
+        let mut quarantined = String::new();
+        for sink in &self.consumers {
+            let live = self.dir.join(format!("{sink}.cursor.live"));
+            let cursor = [self.dir.join(format!("{sink}.cursor")), live.clone()]
+                .iter()
+                .filter_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())
+                .max()
+                .unwrap_or_default();
+            let Position { segment, offset } = cursor;
+            let waiting: u64 = segments
+                .iter()
+                .filter(|(id, _)| *id >= segment)
+                .map(|(id, len)| if *id == segment { len.saturating_sub(offset) } else { *len })
+                .sum();
+            let moved = fs::metadata(live).and_then(|file| file.modified()).ok();
+            let moved = moved.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+            let moved = moved.unwrap_or_default().as_secs();
+            let kept = file_len(&self.dir.join(format!("{sink}.quarantine.jsonl")))?;
+            let label = format!("{{sink=\"{sink}\"}}");
+            undelivered += &format!("event_relay_undelivered_bytes{label} {waiting}\n");
+            delivered_at +=
+                &format!("event_relay_last_delivery_timestamp_seconds{label} {moved}\n");
+            quarantined += &format!("event_relay_quarantine_bytes{label} {kept}\n");
+        }
+        let log: u64 = segments.iter().map(|(_, len)| len).sum();
+        Ok(format!(
+            "# TYPE event_relay_log_bytes gauge\nevent_relay_log_bytes {log}\n\
+             # TYPE event_relay_undelivered_bytes gauge\n{undelivered}\
+             # TYPE event_relay_last_delivery_timestamp_seconds gauge\n{delivered_at}\
+             # TYPE event_relay_quarantine_bytes gauge\n{quarantined}"
+        ))
     }
 
     /// Returns once the record is on disk.
@@ -250,6 +293,15 @@ impl Wal {
             .context("WAL append timed out")?
             .context("WAL writer stopped")?
             .map_err(anyhow::Error::msg)
+    }
+}
+
+/// A file that was deleted or never written has no bytes.
+fn file_len(path: &Path) -> io::Result<u64> {
+    match fs::metadata(path) {
+        Ok(file) => Ok(file.len()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
     }
 }
 
@@ -521,6 +573,30 @@ mod tests {
         assert_eq!(segments(&dir).unwrap(), ids[1..], "older segments go once both passed");
         let mut reader = Reader::new(&dir, Reader::oldest(&dir).unwrap());
         assert!(!drain(&mut reader).is_empty());
+    }
+
+    #[tokio::test]
+    async fn metrics_show_what_each_sink_still_has_to_deliver() {
+        let dir = scratch("metrics");
+        let wal = Wal::open(&dir, u64::MAX, vec!["a".into(), "b".into()]).unwrap();
+        wal.publish(vec![1; 88]).await.unwrap();
+        wal.publish(vec![2; 88]).await.unwrap();
+        fs::write(dir.join("a.cursor"), r#"{"segment":0,"offset":0}"#).unwrap();
+        fs::write(dir.join("a.cursor.live"), r#"{"segment":0,"offset":100}   "#).unwrap();
+        fs::write(dir.join("a.quarantine.jsonl"), "{}\n").unwrap();
+        fs::write(segment_path(&dir, 1), [0; 7]).unwrap();
+        let metrics = wal.metrics().unwrap();
+        for line in [
+            "event_relay_log_bytes 207",
+            r#"event_relay_undelivered_bytes{sink="a"} 107"#,
+            r#"event_relay_undelivered_bytes{sink="b"} 207"#,
+            r#"event_relay_last_delivery_timestamp_seconds{sink="b"} 0"#,
+            r#"event_relay_quarantine_bytes{sink="a"} 3"#,
+            r#"event_relay_quarantine_bytes{sink="b"} 0"#,
+        ] {
+            assert!(metrics.lines().any(|found| found == line), "{line} in {metrics}");
+        }
+        assert!(!metrics.contains(r#"seconds{sink="a"} 0"#));
     }
 
     #[tokio::test]

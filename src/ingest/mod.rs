@@ -28,6 +28,15 @@ pub(super) const SDK_SHA256: &str =
 pub(super) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_WAL_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+const SDK_FETCH: &str = "const fetch = jitsuConfig.fetch || globalThis.fetch;";
+
+/// Makes the pinned SDK send through `retry.js`, in one scope so that nothing leaks into the page.
+fn with_retries(sdk: &str) -> Result<String> {
+    anyhow::ensure!(sdk.matches(SDK_FETCH).count() == 1, "browser SDK has no known send function");
+    let sdk = sdk.replace(SDK_FETCH, "const fetch = jitsuConfig.fetch || relayFetch;");
+    Ok(format!("\"use strict\";\n(() => {{\n{}\n{sdk}\n}})();\n", include_str!("retry.js")))
+}
+
 fn list<T: FromStr>(name: &str) -> Result<Vec<T>, T::Err> {
     env::var(name).unwrap_or_default().split_whitespace().map(str::parse).collect()
 }
@@ -69,6 +78,7 @@ pub(super) async fn serve() -> Result<()> {
         format!("{:x}", Sha256::digest(&script)) == SDK_SHA256,
         "browser SDK checksum mismatch"
     );
+    let script = with_retries(std::str::from_utf8(&script)?)?;
     let origins = list("ANALYTICS_CORS_ORIGINS")?;
     let wal = Wal::open(
         Path::new(&env::var("ANALYTICS_WAL_DIR")?),
@@ -133,6 +143,7 @@ pub(super) fn app(
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/ready", get(http::ready))
+        .route("/metrics", get(http::metrics))
         .route("/p.js", get(http::sdk))
         .route("/v1/batch", post(http::ingest))
         .route("/api/s/{kind}", post(http::ingest))
@@ -140,12 +151,26 @@ pub(super) fn app(
         .layer(RequestDecompressionLayer::new().gzip(true))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
-        .with_state(Arc::new(State { sources, script, wal, trusted_proxies }))
+        .with_state(Arc::new(State {
+            sources,
+            etag: format!("\"{:x}\"", Sha256::digest(&script)),
+            script,
+            wal,
+            trusted_proxies,
+        }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sdk_sends_through_the_retry_queue() {
+        let script = with_retries(&format!("before;{SDK_FETCH}after;")).unwrap();
+        assert!(script.contains("before;const fetch = jitsuConfig.fetch || relayFetch;after;"));
+        assert!(script.contains("const relayFetch ="));
+        assert!(with_retries("an SDK that sends differently").is_err());
+    }
 
     #[tokio::test]
     async fn queued_connections_keep_their_peer_addresses_and_order() -> Result<()> {

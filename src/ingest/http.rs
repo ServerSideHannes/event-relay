@@ -26,6 +26,7 @@ use crate::{Event as Fields, header_value, text as nonempty, wal::Wal};
 pub struct State {
     pub sources: Vec<Source>,
     pub script: Bytes,
+    pub etag: String,
     pub wal: Wal,
     pub trusted_proxies: Vec<IpNet>,
 }
@@ -214,10 +215,15 @@ pub async fn ready(AxumState(state): AxumState<Arc<State>>) -> StatusCode {
     if state.wal.ready() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
 }
 
+pub async fn metrics(AxumState(state): AxumState<Arc<State>>) -> Result<String, StatusCode> {
+    state.wal.metrics().map_err(|error| {
+        tracing::error!(error = format!("{error:#}"), "cannot read delivery metrics");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
 pub async fn sdk(AxumState(state): AxumState<Arc<State>>, headers: HeaderMap) -> Response {
-    static ETAG: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| format!("\"{}\"", super::SDK_SHA256));
-    let etag = ETAG.as_str();
+    let etag = state.etag.as_str();
     if header_value(&headers, "if-none-match") == etag {
         return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
     }
